@@ -1,0 +1,13 @@
+name = "mygolfbooking-reminders"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+[triggers]
+crons = ["*/5 * * * *"]
+[vars]
+APP_ORIGIN = "https://mygolfbooking.pages.dev"
+MAIL_FROM = "mYGolfBooking <bookings@YOUR-VERIFIED-DOMAIN>"
+[[d1_databases]]
+binding = "DB"
+database_name = "mygolfbooking-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
