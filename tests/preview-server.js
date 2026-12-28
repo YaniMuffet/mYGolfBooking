@@ -1,0 +1,12 @@
+// Local UI smoke-test only. Do not deploy this server.
+import http from 'node:http';import fs from 'node:fs';import path from 'node:path';
+import {LocalDB} from './local-db.js';import {onRequest} from '../functions/api/[[path]].js';import {asLocal,now,eventInput} from '../lib/core.js';
+const db=new LocalDB(),origin='http://localhost:8712',env={DB:db,APP_ORIGIN:origin,ADMIN_PASSWORD:'local-preview-only'};
+const date=asLocal(now()).slice(0,10);
+const settings={title:'Social Golf',course:'Lakeside Golf Club',date,first_tee:'07:00',last_tee:'07:40',interval:8,event_end:'12:00',opens_at:date+'T00:00',closes_at:date+'T06:30',start_hole:1,holes:'18',notes:'Meet at the clubhouse 15 minutes before your tee time.',status:'active'};
+const e=eventInput(settings);
+const cols=Object.keys(e);db.db.prepare('INSERT INTO events(id,'+cols.join(',')+') VALUES('+Array(cols.length+1).fill('?').join(',')+')').run('preview-event',...Object.values(e));
+for(const [i,name] of ['David Lee','Jenny Smith','Michael Jones','John Taylor','Helen Wilson','Peter Brown'].entries())db.db.prepare('INSERT INTO bookings(id,event_id,slot,email,name,creator_email,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)').run('b'+i,'preview-event',Math.floor(i/4),'player'+i+'@example.com',name,'player'+i+'@example.com',now(),now());
+const e2=eventInput({...settings,title:'Afternoon Golf',first_tee:'13:00',last_tee:'13:40',event_end:'17:30',closes_at:date+'T12:30'});db.db.prepare('INSERT INTO events(id,'+cols.join(',')+') VALUES('+Array(cols.length+1).fill('?').join(',')+')').run('preview-event2',...Object.values(e2));
+const root=path.resolve('public');
+http.createServer(async(req,res)=>{const u=new URL(req.url,origin);if(u.pathname.startsWith('/api/')){let data='';for await(const c of req)data+=c;const req2=new Request(u,{method:req.method,headers:req.headers,body:req.method==='POST'?data:undefined});const r=await onRequest({request:req2,env});res.writeHead(r.status,Object.fromEntries(r.headers.entries()));res.end(await r.text());return}let f=path.join(root,u.pathname==='/'?'index.html':u.pathname);if(!f.startsWith(root)||!fs.existsSync(f)){res.writeHead(404);res.end();return}res.writeHead(200,{'Content-Type':({'.html':'text/html','.js':'text/javascript','.css':'text/css','.png':'image/png','.webmanifest':'application/manifest+json'}[path.extname(f)]||'application/octet-stream')});res.end(fs.readFileSync(f))}).listen(8712,()=>console.log(origin));
