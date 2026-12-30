@@ -1,14 +1,34 @@
-# mYGolfBooking — Version 1.0 (Cloudflare Pages + D1)
+# mYGolfBooking — Version 2.0 (Cloudflare Pages + D1)
 
 A standalone golf booking PWA, separate from YGolfScoreCard. No password login is required for ordinary users. All visitors can see events, tee groups and player names. A verified email and remembered device session are required to reserve/manage places. Never use an email typed into a form as proof of identity.
+
+## Upgrade existing Version 1 deployment (read first)
+
+**Do not recreate the database or change your existing Cloudflare bindings, variables, administrator password or email configuration.** Version 2 introduces three additive event columns and replacement database triggers. Existing booking IDs, email identities, schedules, bookings, waitlists, sessions and email history remain in place.
+
+1. In the live app, unlock Admin and export a private JSON backup. Keep it off GitHub. Record a D1 Time Travel bookmark as an additional safeguard. Pause booking activity during the upgrade.
+2. Apply `migration_v2.sql` **once only** to the existing `mygolfbooking-db`. Do not run `schema.sql` against an existing v1 database instead. On a computer with Wrangler access, execute `npx wrangler d1 execute mygolfbooking-db --remote --file=migration_v2.sql`. Alternatively paste the migration in the D1 Console; if it accepts only one statement, run each complete statement in order (each CREATE TRIGGER including the whole BEGIN…END body). Stop and report any error; don't rerun a partially applied migration blindly. The replacement triggers are created before removing the old triggers.
+3. Verify the new columns with `PRAGMA table_info(events);` (look for both_tees, break_start and break_end), and verify all five replacement triggers ending in _v2 exist and the old counterparts have been removed.
+4. Upload the contents of the updated mYGolfBooking folder to the **existing** GitHub repository, overwriting the changed paths, including `lib/core.js`, `functions/api/[[path]].js`, `public/app.js`, `public/sw.js`, and `package.json`. Keep the existing directory structure. `schema.sql` is for fresh deployments only; `migration_v2.sql` is for upgrading v1. If using a scheduled reminders Worker, redeploy it using the updated core after the migration.
+5. Wait for successful Cloudflare Pages deployment, refresh the app (close/reopen installed PWA). Test existing bookings and the new event settings before resuming bookings. Do not roll back to v1 software after creating v2 events; old clients cannot interpret dual-tee or break schedules.
+
+### New event scheduling in v2
+
+- Select **Hole 1**, **Hole 10**, or **Both (1 and 10)**. Both creates two independent groups at each scheduled time, four golfers per starting hole (eight total). An email can still book once per event.
+- Optionally enter both Break start and Break finish. Break must begin after the first tee, finish before the event finish, and have positive duration; first and last tee cannot fall in the break. The break starts inclusively and finishes exclusively. Tee intervals remain anchored to the original first tee; tee starts falling within the break are skipped.
+- An event can use another event's free break window if their active windows do not overlap. The entire active period from first tee to event finish (excluding its own break) must fit in free time. This is a scheduling rule, not a guarantee that golfers already on the course have cleared it; admin must verify actual course availability. Opposite starting holes do not by themselves permit overlapping events.
+- Edit previews identify each player's original and revised time and hole. Existing ordinal groups are preserved on their original hole where possible; overflow is moved to available places. Capacity reductions that cannot accommodate all bookings are rejected.
+- V2 backups include both starting tees and break details. V1 backups can still be restored on v2.
+
+Example: first tee 08:00, last tee 10:00, interval 10 min, break 08:30–09:30, both holes. There are seven start times (08:00, 08:10, 08:20, 09:30, 09:40, 09:50, 10:00), fourteen groups and 56 places. A second event may occupy 08:30–09:30 if it finishes by 09:30.
 
 ## 1. What is included
 
 - Calendar, date selection, multiple events per day, course filter, all bookings and My Bookings.
 - Admin creates, copies, edits, cancels and deletes events, including up to 12 weekly occurrences.
-- Start and last tee times, interval, starting hole, 9/18 holes, separate event finish time, and booking opening/closing date/time.
-- All event and booking times use Australia/Sydney (including daylight saving). Events may share a day but may not overlap, even across courses; one event can start exactly as the previous one finishes.
-- Four players maximum per tee time; one place per normalized email per event. Player names are not required to be unique.
+- Start and last tee times, interval, starting hole(s), optional break, 9/18 holes, separate event finish time, and booking opening/closing date/time.
+- All event and booking times use Australia/Sydney (including daylight saving). Events may share a day but their active windows must not overlap, even across courses; a free break window may be used by another event.
+- Four players maximum per tee time per starting hole; one place per normalized email per event. Player names are not required to be unique.
 - Each player owns their booking by verified email, including when someone else books for them. Original verified creator can manage it until the player revokes creator access. Admin can manage all bookings. Changing a booking email is not allowed; cancel and rebook with the correct address instead.
 - Event edit previews keep bookings in their existing ordinal tee groups; if tee times are reduced, overflow groups are moved together where there is space, otherwise members are assigned available places. Saving a reduction is blocked if the total player count cannot fit. Admin can manually move or explicitly cancel bookings first. No booking is silently deleted. If bookings change while a preview is open, review again before saving.
 - Waiting lists for full events, individual confirmation/update/cancellation emails, event change notices, email queue and audit history. Waiting lists notify on a potential opening, first come first served (not automatic promotion).
@@ -101,7 +121,7 @@ The cron trigger runs every five minutes, sends due queued emails, queues one ev
 3. On device B, verify the friend's email. The friend's booking appears under My bookings. Device B can move/cancel it and can revoke device A's creator access. Neither device should see the other's email except for bookings they are authorized to manage.
 4. Fill a tee time (four different players); verify a fifth place cannot be added. Try a second booking with the same email at another tee time in the same event; it must be rejected.
 5. As admin, change first tee, last tee or interval; review original and revised tee times. Save and confirm all existing players remain booked.
-6. Try to create an overlapping second event on the same date; it must be rejected. Create a non-overlapping second event.
+6. Try to create an overlapping second event on the same date; it must be rejected. Create a second event fully inside a free break window; it must be accepted. Check dual-hole capacity and labels.
 7. Set a booking close date/time in the past; ordinary users cannot create/edit/cancel bookings afterward. Admin retains management permission.
 8. Export a backup and CSV; verify that the emails stay private. Test restore only with a disposable test event/database. Restore replaces event/booking/waiting list data atomically, does not restore admin credentials or sessions, and does not generate notifications.
 9. Android: open the production URL in Chrome and choose Install app / Add to Home screen. iOS: open in Safari, use Share → Add to Home Screen. The exact menu depends on the browser.
@@ -123,9 +143,9 @@ For actual Wrangler local development, create untracked .dev.vars from .dev.vars
 - `reminders/` — optional scheduled Worker with config example.
 - `tests/` — local automated API tests and disposable UI preview.
 
-## 9. Version 1 design decisions and limitations
+## 9. Version 2 design decisions and limitations
 
-This is a first working source release, not yet deployed or tested with a real Cloudflare account or live Resend delivery. The SQLite adapter tests transaction and trigger logic but does not replace a production D1 smoke test. Email is the sole identity, no password for players. Creator access is revocable; admin access is a separate shared password. Bookings and player names are visible to anyone with the website link, so only publish with players' consent. Individual email addresses and backups are private. If the site link must remain restricted, consider Cloudflare Access later (this would change the no-login viewing model). The calendar uses Sydney time; no concurrent overlapping events across courses. No automatic tee swaps or forced cancellation on shrinking capacity. No payments, push notifications, SMS, scorecard integration or automatic social-event announcements in this version.
+Version 2 has passed local automated tests, including a v1 database migration, but has not been deployed or tested against your production database. The SQLite adapter tests transaction and trigger logic but does not replace a production D1 smoke test. Email is the sole identity, no password for players. Creator access is revocable; admin access is a separate shared password. Bookings and player names are visible to anyone with the website link, so only publish with players' consent. Individual email addresses and backups are private. If the site link must remain restricted, consider Cloudflare Access later (this would change the no-login viewing model). The calendar uses Sydney time; no concurrent overlapping active event windows across courses, except free break windows as described above. No automatic tee swaps or forced cancellation on shrinking capacity. No payments, push notifications, SMS, scorecard integration or automatic social-event announcements in this version.
 
 Official deployment references:
 - https://developers.cloudflare.com/pages/functions/get-started/
