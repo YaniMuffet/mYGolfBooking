@@ -98,7 +98,7 @@ function eventForm(kind,id,draft=null,conflict=null){
  const days=existing?Math.round((Date.parse(e.date+'T00:00:00Z')-Date.parse(e.opens_local.slice(0,10)+'T00:00:00Z'))/86400000):6;
  const hours=existing?Number(((e.start_at-e.closes_at)/3600).toFixed(6)):0.5;
  const field=(label,name,type,value,extra='')=>'<label>'+label+'<input name="'+name+'" type="'+type+'" value="'+esc(value)+'" '+extra+' required></label>';
- modal(isEdit?'Edit event':kind==='copy-event'?'Copy event':'Create event','<form id="event-form" class="form-stack"><div class="form-grid">'+
+ modal(isEdit?'Edit event':kind==='copy-event'?'Copy event':'Create event','<form id="event-form" class="form-stack">'+(isEdit?'<div class="actions"><button type="button" class="btn secondary" id="copy-from-edit">Copy</button><button type="button" class="btn danger" id="delete-from-edit">Delete</button></div>':kind==='copy-event'?'<p class="form-note">Copy event settings to a new event. Choose a date and create it. Existing bookings and the original event are unchanged.</p>':'')+'<div class="form-grid">'+
  field('Event name','title','text',e.title,'maxlength="100"')+field('Description','course','text',e.course,'maxlength="100"')+
  field('Event date','date','date',e.date)+field('First tee time','first_tee','time',fmt(e.first_tee))+field('Last tee time','last_tee','time',fmt(e.last_tee))+field('Interval (minutes)','interval','number',e.interval,'min="1" max="120"')+'<p class="wide form-note" id="last-tee-adjustment" role="status" hidden></p>'+
  field('Maximum players per tee','max_players','number',capPerTee(e),'min="1" max="12"')+
@@ -168,6 +168,24 @@ function eventForm(kind,id,draft=null,conflict=null){
    if(ev.target.name==='last_tee')requestedLast=ev.target.value;
    if(['first_tee','last_tee','interval'].includes(ev.target.name)){align(Object.fromEntries(new FormData(f)),true);calc()}
  });
+ function editDraft(){
+   const d=align(Object.fromEntries(new FormData(f)));
+   d.related_ids=Array.from(f.querySelectorAll('[name=related_event]:checked'),x=>x.value);
+   if(applied?.key===scheduleKey(d)||unchangedSchedule(d))d.event_end=fmt(scheduleFinish(d));
+   return d;
+ }
+ if(isEdit){
+   $('#copy-from-edit').addEventListener('click',()=>{
+    const d=editDraft();
+    for(const key of ['id','series_id','related_ids','related_event','status','revision','revisions'])delete d[key];
+    d.repeat='1';
+    eventForm('copy-event',id,d);
+   });
+   $('#delete-from-edit').addEventListener('click',async ev=>{
+    ev.target.disabled=true;
+    try{await deleteEventForm(id,editDraft())}catch(err){modalError(err)}finally{ev.target.disabled=false}
+   });
+ }
  calc();if(conflict)showConflict(conflict);
  bindForm('#event-form',async d=>{
   align(d,true);
@@ -188,12 +206,14 @@ async function loadSeries(id){
  const [detail,series]=await Promise.all([api('event?id='+encodeURIComponent(id)),api('admin/event/related?id='+encodeURIComponent(id))]);
  state.detail=detail;state.related=series.related;render();return series;
 }
-async function deleteEventForm(id){
+async function deleteEventForm(id,editDraft=null){
  const series=await loadSeries(id),e=series.event;
- modal('Delete event','<form id="delete-events" class="form-stack"><p><strong>'+esc(e.title)+'</strong> · '+esc(dateLabel(e.date))+' · '+fmt(e.first_tee)+' – '+fmt(e.last_tee)+'</p>'+relatedChecklist(series.related)+'<p class="form-note">The current event and any checked events will be permanently deleted, along with their bookings and waiting lists. Affected players will be notified.</p><button type="submit" class="btn danger">Review deletion</button></form>');
+ modal('Delete event','<form id="delete-events" class="form-stack"><p><strong>'+esc(e.title)+'</strong> · '+esc(dateLabel(e.date))+' · '+fmt(e.first_tee)+' – '+fmt(e.last_tee)+'</p>'+relatedChecklist(series.related,editDraft?.related_ids||[])+'<p class="form-note">The current event and any checked events will be permanently deleted, along with their bookings and waiting lists. Affected players will be notified.</p>'+(editDraft?'<p class="form-note">Unsaved edits will not be saved if you delete the event.</p>':'')+'<button type="submit" class="btn danger">Review deletion</button>'+(editDraft?'<button type="button" class="btn secondary" id="back-delete-edit">Back to editing</button>':'')+'</form>');
+ if(editDraft)$('#back-delete-edit').addEventListener('click',()=>eventForm('edit-event',id,editDraft));
  bindForm('#delete-events',async(d,f)=>{
   const ids=Array.from(f.querySelectorAll('[name=related_event]:checked'),x=>x.value),events=[e,...series.related.filter(x=>ids.includes(x.id))];
-  modal('Confirm deletion','<div class="form-stack"><p>Delete '+events.length+' event(s)? This cannot be undone.</p>'+events.map(x=>'<p>'+esc(dateLabel(x.date)+' '+x.date.slice(0,4))+' · '+fmt(x.first_tee)+' – '+fmt(x.last_tee)+'</p>').join('')+'<button type="button" class="btn danger" id="confirm-series-delete">Delete selected events</button></div>');
+  modal('Confirm deletion','<div class="form-stack"><p>Delete '+events.length+' event(s)? This cannot be undone.</p>'+events.map(x=>'<p>'+esc(dateLabel(x.date)+' '+x.date.slice(0,4))+' · '+fmt(x.first_tee)+' – '+fmt(x.last_tee)+'</p>').join('')+'<button type="button" class="btn danger" id="confirm-series-delete">Delete selected events</button>'+(editDraft?'<button type="button" class="btn secondary" id="back-delete-edit">Back to editing</button>':'')+'</div>');
+  if(editDraft)$('#back-delete-edit').addEventListener('click',()=>eventForm('edit-event',id,{...editDraft,related_ids:ids}));
   $('#confirm-series-delete').addEventListener('click',async ev=>{ev.target.disabled=true;try{const result=await api('admin/event/delete',{id,related_ids:ids,revisions:Object.fromEntries(events.map(x=>[x.id,x.revision])),confirm:'DELETE'});await after(result.count+' event(s) deleted.',false)}catch(err){modalError(err)}finally{ev.target.disabled=false}});
  });
 }
