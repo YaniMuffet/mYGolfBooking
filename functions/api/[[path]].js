@@ -12,10 +12,11 @@ const permitted=(b,u,a)=>!!(a||u&&(b.email===u.email||(b.creator_email===u.email
 const privateBooking=(b,u,a)=>({...b,canManage:permitted(b,u,a),isOwner:!!(u&&b.email===u.email),canRevoke:!!(u&&b.email===u.email&&b.creator_email!==b.email&&b.creator_email!=='admin'&&b.creator_access),email:permitted(b,u,a)?b.email:undefined,creator_email:a||u&&b.creator_email===u.email?b.creator_email:undefined,creator_access:permitted(b,u,a)?b.creator_access:undefined});
 const publicEvent=e=>({...e,status:e.is_draft?'draft':e.status,booking_status:eventStatus(e),tee_count:slots(e),max_capacity:slots(e)*e.max_players,tee_groups:C.teeGroups(e),opens_local:asLocal(e.opens_at),closes_local:asLocal(e.closes_at)});
 async function event(db,id){const e=await one(db,'SELECT * FROM events WHERE id=?',id);if(!e)fail('Event not found',404);return e}
+const dayBooking=(db,date,em)=>one(db,"SELECT 1 AS booked FROM bookings b JOIN events e ON e.id=b.event_id WHERE e.status='active' AND e.date=? AND b.email=? COLLATE NOCASE LIMIT 1",date,em);
 const playerMail=(db,e,b,base,action)=>mail(db,b.email,'mYGolfBooking – '+action,message(e,b,base,action));
 const creatorMail=(db,e,b,base,action)=>b.creator_email!==b.email&&b.creator_access&&b.creator_email!=='admin'?[mail(db,b.creator_email,'mYGolfBooking – '+action,message(e,b,base,action))]:[];
-async function waitingMail(db,e,base){const list=await all(db,'SELECT email FROM waitlist WHERE event_id=? ORDER BY created_at',e.id);return list.map(w=>mail(db,w.email,'mYGolfBooking – place may be available',e.title+' on '+e.date+' may have a free tee place. Bookings are first come, first served: '+base))}
-async function commit(db,arr){try{await db.batch(arr)}catch(e){let s=String(e.message);if((s.includes('guard.ok')||s.includes('CHECK constraint failed: ok=1')))fail('Event changed. Refresh and try again.',409);if(s.includes('UNIQUE constraint failed: bookings'))fail('This email already has a booking for this event.',409);if(s.includes('UNIQUE constraint failed: waitlist'))fail('Already on the waiting list.',409);for(const reason of ['Events overlap','Tee time already full','Invalid tee time','Revised schedule cannot hold all bookings','Player already booked'])if(s.includes(reason))fail(reason,409);throw e}}
+async function waitingMail(db,e,base){const list=await all(db,"SELECT w.email FROM waitlist w WHERE w.event_id=? AND NOT EXISTS(SELECT 1 FROM bookings b JOIN events ev ON ev.id=b.event_id WHERE ev.status='active' AND ev.date=? AND b.email=w.email COLLATE NOCASE) ORDER BY w.created_at",e.id,e.date);return list.map(w=>mail(db,w.email,'mYGolfBooking – place may be available',e.title+' on '+e.date+' may have a free tee place. Bookings are first come, first served: '+base))}
+async function commit(db,arr){try{await db.batch(arr)}catch(e){let s=String(e.message);if((s.includes('guard.ok')||s.includes('CHECK constraint failed: ok=1')))fail('Event changed. Refresh and try again.',409);if(s.includes('UNIQUE constraint failed: bookings'))fail('This email already has a booking for this event.',409);if(s.includes('UNIQUE constraint failed: waitlist'))fail('Already on the waiting list.',409);for(const reason of ['Events overlap','Tee time already full','Invalid tee time','Revised schedule cannot hold all bookings','Player already booked','Player already has a booking on this date','Event change would give a player two bookings on the same date'])if(s.includes(reason))fail(reason,409);throw e}}
 // Find alternative tee windows without booking or modifying any event.
 // All dates in a repeat must be free, and both starting holes share the same calendar.
 const shiftLocal=(s,days)=>typeof s==='string'&&s?C.shiftDate(s.slice(0,10),days)+s.slice(10):s;
@@ -156,6 +157,7 @@ export async function onRequest(ctx){
     if(!Array.isArray(b.players)||!b.players.length||b.players.length>e.max_players)fail('Enter between 1 and '+e.max_players+' players');
     if(!a)await rate(db,'book:'+await hash(u.email),30,3600);
     const ps=b.players.map(p=>({id:uuid(),event_id:e.id,slot,name:clean(p.name,'player name'),email:email(p.email),creator_email:u?.email||'admin',creator_access:1,created_at:now(),updated_at:now()}));if(new Set(ps.map(p=>p.email)).size!==ps.length)fail('Each player needs a different email');
+    for(const p of ps)if(await dayBooking(db,e.date,p.email))fail(p.name+' already has a booking on '+e.date+'. Only one booking per player per day is allowed.',409);
     const batch=[...guard(db,e)];for(const p of ps){batch.push(stmt(db,'INSERT INTO bookings(id,event_id,slot,name,email,creator_email,creator_access,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',p.id,p.event_id,p.slot,p.name,p.email,p.creator_email,p.creator_access,p.created_at,p.updated_at),playerMail(db,e,p,base,'Booking confirmed'),...creatorMail(db,e,p,base,'Booking confirmed'),audit(db,actor(u,a),'book',{id:p.id,event:e.id,player:p.email,slot}));}
     await commit(db,batch);send();return json({ok:true});
   }
@@ -176,6 +178,7 @@ export async function onRequest(ctx){
   }
   if(path==='waitlist/join'&&post){
     if(!u)fail('Verify your email first',401);const e=await event(db,b.event_id);open(e);
+    if(await dayBooking(db,e.date,u.email))fail('You already have a booking on '+e.date+'. Only one booking per player per day is allowed.',409);
     const n=await one(db,'SELECT COUNT(*) AS n FROM bookings WHERE event_id=?',e.id);if(n.n<slots(e)*e.max_players)fail('A tee place is available. Book directly.',409);
     await commit(db,[...guard(db,e),stmt(db,'INSERT INTO waitlist(id,event_id,email,name,created_at) VALUES(?,?,?,?,?)',uuid(),e.id,u.email,u.name,now()),mail(db,u.email,'mYGolfBooking – waiting list','You are on the waiting list for '+e.title+' on '+e.date+'. We will notify you if a place becomes available. '+base)]);send();return json({ok:true});
   }
@@ -205,6 +208,13 @@ export async function onRequest(ctx){
     }
     const ids=olds.map(e=>e.id),minimumPlaces=Math.max(0,...bookings.map(bs=>bs.length));
     await checkEventConflicts(db,inputs,nexts,ids,minimumPlaces);
+    for(let i=0;i<olds.length;i++){
+      const old=olds[i],next=nexts[i];
+      if(next.status==='active'&&(next.date!==old.date||old.status!=='active')){
+        const conflict=await one(db,"SELECT 1 AS conflict FROM bookings own JOIN bookings other ON own.email=other.email COLLATE NOCASE JOIN events e ON e.id=other.event_id WHERE own.event_id=? AND e.id<>? AND e.status='active' AND e.date=? LIMIT 1",old.id,old.id,next.date);
+        if(conflict)fail('Event change would give a player two bookings on the same date: '+next.date+'. Resolve the conflicting booking first.',409);
+      }
+    }
     const plans=olds.map((old,i)=>eventPlan(old,nexts[i],bookings[i]));
     const summary=olds.map((old,i)=>({id:old.id,date:nexts[i].date,old_date:old.date,from:C.fmt(old.first_tee)+' – '+C.fmt(old.last_tee),to:C.fmt(nexts[i].first_tee)+' – '+C.fmt(nexts[i].last_tee),slots:slots(nexts[i]),max_capacity:slots(nexts[i])*nexts[i].max_players,status:nexts[i].is_draft?'Draft':nexts[i].status==='cancelled'?'Cancelled':'Active',moved:plans[i].moves.length}));
     if(path==='admin/event/preview')return json({revision:olds[0].revision,revisions:Object.fromEntries(olds.map(e=>[e.id,e.revision])),preview:plans.flatMap((plan,i)=>plan.preview.map(p=>({...p,date:nexts[i].date}))),events:summary,slots:summary[0].slots,max_capacity:summary[0].max_capacity,moved:summary.reduce((n,e)=>n+e.moved,0)});
