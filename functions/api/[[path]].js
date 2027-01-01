@@ -1,6 +1,6 @@
 import * as C from '../../lib/core.js';
 const {all,one,run,stmt,guard,audit,mail,now,uuid,fail,clean,email,eventInput,slots,tee,eventStatus,open,message,hash,secret,eventPlan,asLocal}=C;
-const EVENT_COLS=['title','course','date','first_tee','last_tee','interval','event_end','opens_at','closes_at','start_at','end_at','start_hole','holes','notes','status'];
+const EVENT_COLS=['title','course','date','first_tee','last_tee','interval','event_end','opens_at','closes_at','start_at','end_at','start_hole','both_tees','break_start','break_end','holes','notes','status','max_players'];
 const insertEvent=(db,e,id=uuid())=>stmt(db,'INSERT INTO events(id,'+EVENT_COLS.join(',')+') VALUES('+Array(EVENT_COLS.length+1).fill('?').join(',')+')',id,...EVENT_COLS.map(k=>e[k]));
 const cookie=(name,value,age)=>name+'='+value+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age='+age;
 const json=(v,status=200,headers={})=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...headers}});
@@ -10,7 +10,7 @@ async function rate(db,key,max,period){const bucket=Math.floor(now()/period);con
 const actor=(u,a)=>a?'admin':u.email;
 const permitted=(b,u,a)=>!!(a||u&&(b.email===u.email||(b.creator_email===u.email&&b.creator_access)));
 const privateBooking=(b,u,a)=>({...b,canManage:permitted(b,u,a),isOwner:!!(u&&b.email===u.email),canRevoke:!!(u&&b.email===u.email&&b.creator_email!==b.email&&b.creator_email!=='admin'&&b.creator_access),email:permitted(b,u,a)?b.email:undefined,creator_email:a||u&&b.creator_email===u.email?b.creator_email:undefined,creator_access:permitted(b,u,a)?b.creator_access:undefined});
-const publicEvent=e=>({...e,booking_status:eventStatus(e),tee_count:slots(e),opens_local:asLocal(e.opens_at),closes_local:asLocal(e.closes_at)});
+const publicEvent=e=>({...e,booking_status:eventStatus(e),tee_count:slots(e),max_capacity:slots(e)*e.max_players,tee_groups:C.teeGroups(e),opens_local:asLocal(e.opens_at),closes_local:asLocal(e.closes_at)});
 async function event(db,id){const e=await one(db,'SELECT * FROM events WHERE id=?',id);if(!e)fail('Event not found',404);return e}
 const playerMail=(db,e,b,base,action)=>mail(db,b.email,'mYGolfBooking – '+action,message(e,b,base,action));
 const creatorMail=(db,e,b,base,action)=>b.creator_email!==b.email&&b.creator_access&&b.creator_email!=='admin'?[mail(db,b.creator_email,'mYGolfBooking – '+action,message(e,b,base,action))]:[];
@@ -65,12 +65,12 @@ export async function onRequest(ctx){
   }
   if(path==='mine'&&!post){
     if(!u)return json({bookings:[],waiting:[]});
-    return json({bookings:await all(db,'SELECT b.*,e.title,e.course,e.date,e.first_tee,e.interval,e.status,e.closes_at,e.opens_at,e.end_at FROM bookings b JOIN events e ON e.id=b.event_id WHERE b.email=? OR (b.creator_email=? AND b.creator_access=1) ORDER BY e.date DESC,b.slot',u.email,u.email),waiting:await all(db,'SELECT w.*,e.title,e.date,e.course FROM waitlist w JOIN events e ON e.id=w.event_id WHERE w.email=? ORDER BY e.date DESC',u.email)});
+    return json({bookings:await all(db,'SELECT b.*,e.title,e.course,e.date,e.first_tee,e.last_tee,e.interval,e.start_hole,e.both_tees,e.break_start,e.break_end,e.status,e.closes_at,e.opens_at,e.end_at FROM bookings b JOIN events e ON e.id=b.event_id WHERE b.email=? OR (b.creator_email=? AND b.creator_access=1) ORDER BY e.date DESC,b.slot',u.email,u.email),waiting:await all(db,'SELECT w.*,e.title,e.date,e.course FROM waitlist w JOIN events e ON e.id=w.event_id WHERE w.email=? ORDER BY e.date DESC',u.email)});
   }
   if(path==='book'&&post){
     auth();const e=await event(db,b.event_id);if(!a)open(e);else if(e.status==='cancelled')fail('Event is cancelled');
     const slot=Number(b.slot);if(!Number.isInteger(slot)||slot<0||slot>=slots(e))fail('Invalid tee time');
-    if(!Array.isArray(b.players)||!b.players.length||b.players.length>4)fail('Enter one to four players');
+    if(!Array.isArray(b.players)||!b.players.length||b.players.length>e.max_players)fail('Enter between 1 and '+e.max_players+' players');
     if(!a)await rate(db,'book:'+await hash(u.email),30,3600);
     const ps=b.players.map(p=>({id:uuid(),event_id:e.id,slot,name:clean(p.name,'player name'),email:email(p.email),creator_email:u?.email||'admin',creator_access:1,created_at:now(),updated_at:now()}));if(new Set(ps.map(p=>p.email)).size!==ps.length)fail('Each player needs a different email');
     const batch=[...guard(db,e)];for(const p of ps){batch.push(stmt(db,'INSERT INTO bookings(id,event_id,slot,name,email,creator_email,creator_access,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',p.id,p.event_id,p.slot,p.name,p.email,p.creator_email,p.creator_access,p.created_at,p.updated_at),playerMail(db,e,p,base,'Booking confirmed'),...creatorMail(db,e,p,base,'Booking confirmed'),audit(db,actor(u,a),'book',{id:p.id,event:e.id,player:p.email,slot}));}
@@ -93,7 +93,7 @@ export async function onRequest(ctx){
   }
   if(path==='waitlist/join'&&post){
     if(!u)fail('Verify your email first',401);const e=await event(db,b.event_id);open(e);
-    const n=await one(db,'SELECT COUNT(*) AS n FROM bookings WHERE event_id=?',e.id);if(n.n<slots(e)*4)fail('A tee place is available. Book directly.',409);
+    const n=await one(db,'SELECT COUNT(*) AS n FROM bookings WHERE event_id=?',e.id);if(n.n<slots(e)*e.max_players)fail('A tee place is available. Book directly.',409);
     await commit(db,[...guard(db,e),stmt(db,'INSERT INTO waitlist(id,event_id,email,name,created_at) VALUES(?,?,?,?,?)',uuid(),e.id,u.email,u.name,now()),mail(db,u.email,'mYGolfBooking – waiting list','You are on the waiting list for '+e.title+' on '+e.date+'. We will notify you if a place becomes available. '+base)]);send();return json({ok:true});
   }
   if(path==='waitlist/delete'&&post){
@@ -102,18 +102,20 @@ export async function onRequest(ctx){
   if(path==='admin/event/create'&&post){
     admin();const first=eventInput(b),repeat=Number(b.repeat||1);if(!Number.isInteger(repeat)||repeat<1||repeat>12)fail('Create between 1 and 12 weekly events');
     const shift=(s,days)=>{let d=new Date(s.slice(0,10)+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+days);return d.toISOString().slice(0,10)+s.slice(10)};
-    const batch=[];for(let i=0;i<repeat;i++){const e=i?eventInput({...b,date:shift(b.date,i*7),opens_at:shift(b.opens_at,i*7),closes_at:shift(b.closes_at,i*7)}):first;const id=uuid();batch.push(insertEvent(db,e,id),audit(db,'admin','event created',{id,title:e.title,date:e.date}))}
+    const batch=[];for(let i=0;i<repeat;i++){const e=i?eventInput({...b,date:shift(b.date,i*7),opens_at:b.opens_at?shift(b.opens_at,i*7):undefined,closes_at:b.closes_at?shift(b.closes_at,i*7):undefined}):first;const id=uuid();batch.push(insertEvent(db,e,id),audit(db,'admin','event created',{id,title:e.title,date:e.date}))}
     await commit(db,batch);return json({ok:true});
   }
   if((path==='admin/event/preview'||path==='admin/event/update')&&post){
     admin();const old=await event(db,b.id),next=eventInput(b);
     if(path==='admin/event/update'&&Number(b.revision)!==old.revision)fail('Bookings changed. Review the reschedule again.',409);
-    const overlap=await one(db,'SELECT title FROM events WHERE id<>? AND status=\'active\' AND start_at<? AND end_at>?',old.id,next.end_at,next.start_at);if(next.status==='active'&&overlap)fail('Overlaps with '+overlap.title,409);
+    const overlap=(await all(db,"SELECT * FROM events WHERE id<>? AND status='active' AND date=?",old.id,next.date)).find(e=>C.overlaps(e,next));if(next.status==='active'&&overlap)fail('Overlaps with '+overlap.title,409);
     const bs=await all(db,'SELECT * FROM bookings WHERE event_id=? ORDER BY slot,created_at,id',old.id),plan=eventPlan(old,next,bs);
-    if(path==='admin/event/preview')return json({revision:old.revision,preview:plan.preview,slots:slots(next),moved:plan.moves.length});
+    if(path==='admin/event/preview')return json({revision:old.revision,preview:plan.preview,slots:slots(next),max_capacity:slots(next)*next.max_players,moved:plan.moves.length});
     const batch=[...guard(db,old)];
-    for(const p of plan.moves)batch.push(stmt(db,'UPDATE bookings SET slot=?,updated_at=? WHERE id=?',p.slot,now(),p.id));
+    // Move affected groups atomically: remove moving rows first, update event, then reinsert.
+    for(const p of plan.moves)batch.push(stmt(db,'DELETE FROM bookings WHERE id=?',p.id));
     batch.push(stmt(db,'UPDATE events SET '+EVENT_COLS.map(k=>k+'=?').join(',')+',revision=revision+1 WHERE id=?',...EVENT_COLS.map(k=>next[k]),old.id));
+    for(const p of plan.moves)batch.push(stmt(db,'INSERT INTO bookings(id,event_id,slot,name,email,creator_email,creator_access,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',p.id,p.event_id,p.slot,p.name,p.email,p.creator_email,p.creator_access,p.created_at,now()));
     const changed=EVENT_COLS.some(k=>old[k]!==next[k]);
     if(changed)for(const p of bs){const updated=plan.moves.find(x=>x.id===p.id)||p,action=next.status==='cancelled'?'Event cancelled':'Event details updated';batch.push(playerMail(db,next,updated,base,action),...creatorMail(db,next,updated,base,action))}
     if(changed){const ws=await all(db,'SELECT email FROM waitlist WHERE event_id=?',old.id);for(const w of ws)batch.push(mail(db,w.email,'mYGolfBooking – event updated',next.title+' on '+next.date+' has changed ('+next.status+'). Check details: '+base));}
@@ -126,13 +128,16 @@ export async function onRequest(ctx){
     for(const w of ws)batch.push(mail(db,w.email,'mYGolfBooking – event deleted',e.title+' on '+e.date+' has been deleted. '+base));
     batch.push(stmt(db,'DELETE FROM events WHERE id=?',e.id),audit(db,'admin','event deleted',{id:e.id,bookings:bs.length}));await commit(db,batch);send();return json({ok:true});
   }
-  if(path==='admin/backup'&&!post){admin();const result=await db.batch(['events','bookings','waitlist'].map(t=>stmt(db,'SELECT * FROM '+t)));const [events,bookings,waitlist]=result.map(r=>r.results);return json({format:'mYGolfBooking-v1',exported_at:now(),events,bookings,waitlist})}
+  if(path==='admin/backup'&&!post){admin();const result=await db.batch(['events','bookings','waitlist'].map(t=>stmt(db,'SELECT * FROM '+t)));const [events,bookings,waitlist]=result.map(r=>r.results);return json({format:'mYGolfBooking-v3',exported_at:now(),events,bookings,waitlist})}
   if(path==='admin/restore'&&post){
-    admin();if(b.confirm!=='RESTORE'||b.backup?.format!=='mYGolfBooking-v1')fail('Select a valid backup and confirm RESTORE');
+    admin();if(b.confirm!=='RESTORE'||!['mYGolfBooking-v1','mYGolfBooking-v2','mYGolfBooking-v3'].includes(b.backup?.format))fail('Select a valid backup and confirm RESTORE');
     const data=b.backup;if(!['events','bookings','waitlist'].every(k=>Array.isArray(data[k])))fail('Invalid backup');
     const tables={events:['id',...EVENT_COLS,'revision'],bookings:['id','event_id','slot','email','name','creator_email','creator_access','created_at','updated_at'],waitlist:['id','event_id','email','name','created_at']};
+    // V1 backups used a single tee and no breaks.
+    if(data.format==='mYGolfBooking-v1')data.events=data.events.map(e=>({...e,both_tees:0,break_start:null,break_end:null}));
+    if(data.format!=='mYGolfBooking-v3')data.events=data.events.map(e=>({...e,max_players:4}));
     // Validate canonical identity and times before restoring; database triggers enforce capacity and overlap.
-    for(const e of data.events){const validated=eventInput({...e,first_tee:C.fmt(e.first_tee),last_tee:C.fmt(e.last_tee),event_end:C.fmt(e.event_end),opens_at:asLocal(e.opens_at),closes_at:asLocal(e.closes_at)});if(EVENT_COLS.some(k=>validated[k]!==e[k]))fail('Invalid event in backup')}
+    for(const e of data.events){const validated=eventInput({...e,first_tee:C.fmt(e.first_tee),last_tee:C.fmt(e.last_tee),event_end:C.fmt(e.event_end),break_start:e.break_start==null?'':C.fmt(e.break_start),break_end:e.break_end==null?'':C.fmt(e.break_end),opens_at:asLocal(e.opens_at),closes_at:asLocal(e.closes_at)});if(EVENT_COLS.some(k=>validated[k]!==e[k]))fail('Invalid event in backup')}
     for(const p of [...data.bookings,...data.waitlist]){if(email(p.email)!==p.email||clean(p.name,'player name')!==p.name)fail('Invalid player in backup')}
     for(const p of data.bookings)if(p.creator_email!=='admin'&&email(p.creator_email)!==p.creator_email)fail('Invalid creator email');
     const batch=[stmt(db,'DELETE FROM waitlist'),stmt(db,'DELETE FROM bookings'),stmt(db,'DELETE FROM events'),stmt(db,'DELETE FROM reminders'),stmt(db,"DELETE FROM outbox WHERE sent_at IS NULL AND subject<>'mYGolfBooking – verify your email'")];
