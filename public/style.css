@@ -3,3 +3,5 @@
 .event-calculation{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;padding:12px;border:1px solid #c6dcd0;border-radius:10px;background:#eff7f1;color:#184c31}
 .event-calculation span{grid-column:1/-1;font-size:.85rem}
 .calculated-date{display:block;min-height:42px;padding:10px;border-radius:8px;background:#f1f4f2;color:#184c31;font-weight:600;font-size:.9rem}
+
+#conflict-options[hidden]{display:none}

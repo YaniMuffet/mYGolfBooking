@@ -16,12 +16,12 @@ const holeLabel=e=>e.both_tees?'1 & 10':String(e.start_hole);
 const breakLabel=e=>e.break_start==null?'None':fmt(e.break_start)+' – '+fmt(e.break_end);
 const dateLabel=d=>new Date(d+'T12:00:00Z').toLocaleDateString('en-AU',{weekday:'long',day:'numeric',month:'long',timeZone:'UTC'});
 const monthLabel=m=>new Date(m+'-01T12:00:00Z').toLocaleDateString('en-AU',{month:'long',year:'numeric',timeZone:'UTC'});
-const localLabel=s=>s?.replace('T',' ')||'';
+const localLabel=s=>s?dateLabel(s.slice(0,10))+' '+s.slice(0,4)+' · '+s.slice(11,16):'';
 const btn=(label,action,data='',cls='')=>'<button type="button" class="btn '+cls+'" data-act="'+esc(action)+'" data-id="'+esc(data)+'">'+esc(label)+'</button>';
 const empty=(title,desc='')=>'<div class="empty"><strong>'+esc(title)+'</strong><p>'+esc(desc)+'</p></div>';
 let state={me:{},tab:'calendar',month:today().slice(0,7),date:today(),events:[],detail:null,course:'',allMonth:today().slice(0,7),adminMonth:today().slice(0,7),mine:[],waiting:[]};
 let epoch=0;
-async function api(path,data){const options={credentials:'same-origin',cache:'no-store'};if(data!==undefined)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let r;try{r=await fetch('/api/'+path,options)}catch{throw Error('Connection unavailable. Bookings require an internet connection.')}let b;try{b=await r.json()}catch{throw Error('The server is unavailable. Check the deployment and database.')}if(!r.ok)throw Error(b.error||'Request failed');return b}
+async function api(path,data){const options={credentials:'same-origin',cache:'no-store'};if(data!==undefined)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});let r;try{r=await fetch('/api/'+path,options)}catch{throw Error('Connection unavailable. Bookings require an internet connection.')}let b;try{b=await r.json()}catch{throw Error('The server is unavailable. Check the deployment and database.')}if(!r.ok)throw Object.assign(Error(b.error||'Request failed'),{suggestions:b.suggestions});return b}
 function note(msg,error=false){let n=$('#notice');n.hidden=!msg;n.textContent=msg;n.className='notice'+(error?' error':'');if(msg)window.scrollTo({top:0,behavior:'smooth'})}
 function modal(title,html){$('#dialog-title').textContent=title;dbody.innerHTML='<div class="dialog-error" hidden role="alert"></div>'+html;if(!dialog.open)dialog.showModal()}
 function modalError(e){const n=dbody.querySelector('.dialog-error');if(n){n.textContent=e.message||e;n.hidden=false;n.scrollIntoView({block:'nearest'})}}
@@ -86,7 +86,7 @@ function alignedLastTee(first,last,interval){
  if(!Number.isInteger(first)||!Number.isInteger(last)||!Number.isInteger(interval)||interval<1||interval>120||first>last)return NaN;
  return first+Math.floor((last-first)/interval)*interval;
 }
-function eventForm(kind,id){
+function eventForm(kind,id,draft=null,conflict=null){
  const existing=kind==='create'?null:state.detail?.event?.id===id?state.detail.event:null,isEdit=kind==='edit-event';
  const date=existing?.date||state.date||today(), e=existing||{title:'',course:'',date,first_tee:420,last_tee:460,interval:8,start_hole:1,holes:'18',notes:'',status:'active',max_players:4};
  const days=existing?Math.round((Date.parse(e.date+'T00:00:00Z')-Date.parse(e.opens_local.slice(0,10)+'T00:00:00Z'))/86400000):6;
@@ -107,9 +107,30 @@ function eventForm(kind,id){
  '<label class="wide">Closing date and time (Sydney)<output id="closing-date" class="calculated-date"></output></label>'+
  (!isEdit?field('Weeks to repeat (including first event)','repeat','number',1,'min="1" max="12"'):'')+
  (isEdit?'<label>Status<select name="status"><option value="active" '+(e.status==='active'?'selected':'')+'>Active</option><option value="cancelled" '+(e.status==='cancelled'?'selected':'')+'>Cancelled</option></select></label>':'')+
- '<label class="wide">Notes<textarea name="notes" maxlength="1000">'+esc(e.notes)+'</textarea></label></div><p class="form-note" id="timing-note" role="status"></p><button type="submit" class="btn">'+(isEdit?'Review changes':'Create event')+'</button></form>');
+ '<label class="wide">Notes<textarea name="notes" maxlength="1000">'+esc(e.notes)+'</textarea></label></div><div id="conflict-options" class="form-stack" role="status" hidden></div><p class="form-note" id="timing-note" role="status"></p><button type="submit" class="btn">'+(isEdit?'Review changes':'Create event')+'</button></form>');
  const f=$('#event-form'),mins=s=>s?Number(s.split(':')[0])*60+Number(s.split(':')[1]):NaN;
+ if(draft)for(const [name,value] of Object.entries(draft)){if(f.elements[name])f.elements[name].value=value??''}
  let requestedLast=f.elements.last_tee.value;
+ let applied=null;
+ const scheduleKey=d=>[d.date,d.first_tee,d.last_tee,d.interval,d.break_start,d.break_end].join('|');
+ if(draft?.event_end)applied={key:scheduleKey(draft),finish:mins(draft.event_end)};
+ function showConflict(err){
+   const panel=$('#conflict-options');if(!panel)return;
+   panel.hidden=false;
+   panel.innerHTML='<p class="dialog-error">'+esc(err.message)+'</p>'+err.suggestions.map((s,i)=>'<div class="seat-box"><strong>'+esc(s.first_tee)+' – '+esc(s.last_tee)+'</strong><p class="form-note">'+s.tee_count+' tee times · '+s.max_capacity+' maximum players · Reserved until '+esc(s.event_end)+(s.break_start?' · Break '+esc(s.break_start)+'–'+esc(s.break_end):'')+(s.shortened?' · Shorter schedule':'')+'</p><button type="button" class="btn secondary" data-suggestion="'+i+'">Use these times</button></div>').join('');
+   panel.querySelectorAll('[data-suggestion]').forEach(button=>button.addEventListener('click',()=>{
+    const suggestion=err.suggestions[Number(button.dataset.suggestion)];
+    for(const name of ['first_tee','last_tee','break_start','break_end'])f.elements[name].value=suggestion[name]??'';
+    requestedLast=suggestion.last_tee;
+    applied={key:scheduleKey(Object.fromEntries(new FormData(f))),finish:mins(suggestion.event_end)};
+    panel.hidden=true;calc();f.elements.first_tee.scrollIntoView?.({block:'center'});
+   }));
+   panel.scrollIntoView?.({block:'nearest'});
+ }
+ function scheduleFinish(d){
+   if(applied?.key===scheduleKey(d))return applied.finish;
+   return unchangedSchedule(d)?e.event_end:mins(d.last_tee)+Number(d.interval);
+ }
  function align(d,commit=false){
    const adjusted=alignedLastTee(mins(d.first_tee),mins(requestedLast),Number(d.interval));
    const notice=$('#last-tee-adjustment');
@@ -124,7 +145,7 @@ function eventForm(kind,id){
  }
  function unchangedSchedule(d){return isEdit&&d.date===e.date&&mins(d.first_tee)===e.first_tee&&mins(d.last_tee)===e.last_tee&&Number(d.interval)===e.interval&&(d.break_start?mins(d.break_start):null)===(e.break_start??null)&&(d.break_end?mins(d.break_end):null)===(e.break_end??null)}
  function calc(){
-  const d=align(Object.fromEntries(new FormData(f))),first=mins(d.first_tee),last=mins(d.last_tee),iv=Number(d.interval),start=mins(d.break_start),end=mins(d.break_end),finish=unchangedSchedule(d)?e.event_end:last+iv,max=Number(d.max_players),msg=$('#capacity');
+  const d=align(Object.fromEntries(new FormData(f))),first=mins(d.first_tee),last=mins(d.last_tee),iv=Number(d.interval),start=mins(d.break_start),end=mins(d.break_end),finish=scheduleFinish(d),max=Number(d.max_players),msg=$('#capacity');
   const opening=shiftDate(d.date,-Number(d.opens_days)),firstEpoch=sydneyEpoch(d.date+'T'+d.first_tee),closeEpoch=firstEpoch-Math.round(Number(d.closes_hours)*60)*60000;
   const closes=Number.isFinite(closeEpoch)?sydneyLocal(closeEpoch):'';
   $('#opening-date').textContent=opening?dateLabel(opening)+' '+opening.slice(0,4):'—';
@@ -136,17 +157,19 @@ function eventForm(kind,id){
   const both=d.start_hole==='both',groups=teeGroups({first_tee:first,last_tee:last,interval:iv,start_hole:Number(d.start_hole),both_tees:both,break_start:Number.isFinite(start)?start:null,break_end:end}).length;
   msg.innerHTML='<strong>'+groups+' tee times</strong><strong>'+groups*max+' maximum players</strong><span>'+(both?groups/2+' clock times · Hole 1 and 10 · ':'')+'Reserved until '+fmt(finish)+(Number.isFinite(start)?' · Break excluded':'')+'</span>';
  }
- f.addEventListener('input',ev=>{if(ev.target.name==='last_tee')requestedLast=ev.target.value;calc()});
+ f.addEventListener('input',ev=>{if(ev.target.name==='last_tee')requestedLast=ev.target.value;const panel=$('#conflict-options');if(panel)panel.hidden=true;calc()});
  f.addEventListener('change',ev=>{
    if(ev.target.name==='last_tee')requestedLast=ev.target.value;
    if(['first_tee','last_tee','interval'].includes(ev.target.name)){align(Object.fromEntries(new FormData(f)),true);calc()}
  });
- calc();
+ calc();if(conflict)showConflict(conflict);
  bindForm('#event-form',async d=>{
   align(d,true);
-  if(unchangedSchedule(d))d.event_end=fmt(e.event_end);
+  if(applied?.key===scheduleKey(d)||unchangedSchedule(d))d.event_end=fmt(scheduleFinish(d));
+  try{
   if(!isEdit){await api('admin/event/create',d);state.month=d.date.slice(0,7);state.adminMonth=state.month;state.date=d.date;state.course='';await after(Number(d.repeat)>1?d.repeat+' weekly events created.':'Event created.',false);return}
-  d.id=id;const preview=await api('admin/event/preview',d);d.revision=preview.revision;modal('Review event changes','<div class="form-stack"><p>'+preview.slots+' tee times · '+preview.max_capacity+' maximum players. '+preview.moved+' players reallocated to available groups if necessary.</p><div class="table-wrap"><table><thead><tr><th>Player</th><th>Original tee</th><th>Revised tee</th></tr></thead><tbody>'+preview.preview.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.from)+'</td><td>'+esc(p.to)+'</td></tr>').join('')+'</tbody></table></div><p class="form-note">Existing groups keep their slot positions where possible. All affected players will be notified. No bookings will be silently removed.</p><button class="btn" id="confirm-event">Save changes</button>'+btn('Back to editing','edit-event',id,'secondary')+'</div>');$('#confirm-event').addEventListener('click',async ev=>{ev.target.disabled=true;try{await api('admin/event/update',d);state.month=d.date.slice(0,7);state.adminMonth=state.month;state.date=d.date;await after('Event updated. Notification emails queued.')}catch(err){modalError(err)}finally{ev.target.disabled=false}})
+  d.id=id;const preview=await api('admin/event/preview',d);d.revision=preview.revision;modal('Review event changes','<div class="form-stack"><p>'+preview.slots+' tee times · '+preview.max_capacity+' maximum players. '+preview.moved+' players reallocated to available groups if necessary.</p><div class="table-wrap"><table><thead><tr><th>Player</th><th>Original tee</th><th>Revised tee</th></tr></thead><tbody>'+preview.preview.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.from)+'</td><td>'+esc(p.to)+'</td></tr>').join('')+'</tbody></table></div><p class="form-note">Existing groups keep their slot positions where possible. All affected players will be notified. No bookings will be silently removed.</p><button class="btn" id="confirm-event">Save changes</button>'+btn('Back to editing','edit-event',id,'secondary')+'</div>');$('#confirm-event').addEventListener('click',async ev=>{ev.target.disabled=true;try{await api('admin/event/update',d);state.month=d.date.slice(0,7);state.adminMonth=state.month;state.date=d.date;await after('Event updated. Notification emails queued.')}catch(err){if(Array.isArray(err.suggestions))eventForm(kind,id,d,err);else modalError(err)}finally{ev.target.disabled=false}})
+  }catch(err){if(Array.isArray(err.suggestions))showConflict(err);else throw err}
  });
 }
 function download(filename,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
