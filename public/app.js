@@ -81,6 +81,11 @@ function manage(id){const {event:e,bookings}=state.detail,b=bookings.find(p=>p.i
 function shiftDate(date,days){const d=new Date(date+'T00:00:00Z');if(!Number.isFinite(+d)||!Number.isFinite(days))return '';d.setUTCDate(d.getUTCDate()+days);return Number.isFinite(+d)?d.toISOString().slice(0,10):''}
 function sydneyLocal(ms){const p=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Australia/Sydney',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(ms).map(p=>[p.type,p.value]));return p.year+'-'+p.month+'-'+p.day+'T'+p.hour+':'+p.minute}
 function sydneyEpoch(local){const ms=Date.parse(local+'Z');if(!Number.isFinite(ms))return NaN;const matches=[10,11].map(h=>ms-h*3600000).filter(t=>sydneyLocal(t)===local);return matches.length===1?matches[0]:NaN}
+// The requested last tee is a cutoff, not necessarily an exact interval.
+function alignedLastTee(first,last,interval){
+ if(!Number.isInteger(first)||!Number.isInteger(last)||!Number.isInteger(interval)||interval<1||interval>120||first>last)return NaN;
+ return first+Math.floor((last-first)/interval)*interval;
+}
 function eventForm(kind,id){
  const existing=kind==='create'?null:state.detail?.event?.id===id?state.detail.event:null,isEdit=kind==='edit-event';
  const date=existing?.date||state.date||today(), e=existing||{title:'',course:'',date,first_tee:420,last_tee:460,interval:8,start_hole:1,holes:'18',notes:'',status:'active',max_players:4};
@@ -89,7 +94,7 @@ function eventForm(kind,id){
  const field=(label,name,type,value,extra='')=>'<label>'+label+'<input name="'+name+'" type="'+type+'" value="'+esc(value)+'" '+extra+' required></label>';
  modal(isEdit?'Edit event':kind==='copy-event'?'Copy event':'Create event','<form id="event-form" class="form-stack"><div class="form-grid">'+
  field('Event name','title','text',e.title,'maxlength="100"')+field('Description','course','text',e.course,'maxlength="100"')+
- field('Event date','date','date',e.date)+field('First tee time','first_tee','time',fmt(e.first_tee))+field('Last tee time','last_tee','time',fmt(e.last_tee))+field('Interval (minutes)','interval','number',e.interval,'min="1" max="120"')+
+ field('Event date','date','date',e.date)+field('First tee time','first_tee','time',fmt(e.first_tee))+field('Last tee time','last_tee','time',fmt(e.last_tee))+field('Interval (minutes)','interval','number',e.interval,'min="1" max="120"')+'<p class="wide form-note" id="last-tee-adjustment" role="status" hidden></p>'+
  field('Maximum players per tee','max_players','number',capPerTee(e),'min="1" max="12"')+
  '<label>Holes<select name="holes"><option value="9" '+(holeCount(e)===9?'selected':'')+'>9</option><option value="18" '+(holeCount(e)===18?'selected':'')+'>18</option></select></label>'+
  '<label>Start hole<select name="start_hole"><option value="1" '+(!e.both_tees&&e.start_hole===1?'selected':'')+'>Hole 1</option><option value="10" '+(!e.both_tees&&e.start_hole===10?'selected':'')+'>Hole 10</option><option value="both" '+(e.both_tees?'selected':'')+'>Both (1 and 10)</option></select></label>'+
@@ -104,22 +109,41 @@ function eventForm(kind,id){
  (isEdit?'<label>Status<select name="status"><option value="active" '+(e.status==='active'?'selected':'')+'>Active</option><option value="cancelled" '+(e.status==='cancelled'?'selected':'')+'>Cancelled</option></select></label>':'')+
  '<label class="wide">Notes<textarea name="notes" maxlength="1000">'+esc(e.notes)+'</textarea></label></div><p class="form-note" id="timing-note" role="status"></p><button type="submit" class="btn">'+(isEdit?'Review changes':'Create event')+'</button></form>');
  const f=$('#event-form'),mins=s=>s?Number(s.split(':')[0])*60+Number(s.split(':')[1]):NaN;
+ let requestedLast=f.elements.last_tee.value;
+ function align(d,commit=false){
+   const adjusted=alignedLastTee(mins(d.first_tee),mins(requestedLast),Number(d.interval));
+   const notice=$('#last-tee-adjustment');
+   const changed=Number.isFinite(adjusted)&&fmt(adjusted)!==requestedLast;
+   notice.hidden=!changed;
+   notice.textContent=changed?'Last tee adjusted from '+requestedLast+' to '+fmt(adjusted)+' to fit the interval.':'';
+   if(Number.isFinite(adjusted)){
+    d.last_tee=fmt(adjusted);
+    if(commit)f.elements.last_tee.value=d.last_tee;
+   }
+   return d;
+ }
  function unchangedSchedule(d){return isEdit&&d.date===e.date&&mins(d.first_tee)===e.first_tee&&mins(d.last_tee)===e.last_tee&&Number(d.interval)===e.interval&&(d.break_start?mins(d.break_start):null)===(e.break_start??null)&&(d.break_end?mins(d.break_end):null)===(e.break_end??null)}
  function calc(){
-  const d=Object.fromEntries(new FormData(f)),first=mins(d.first_tee),last=mins(d.last_tee),iv=Number(d.interval),start=mins(d.break_start),end=mins(d.break_end),finish=unchangedSchedule(d)?e.event_end:last+iv,max=Number(d.max_players),msg=$('#capacity');
+  const d=align(Object.fromEntries(new FormData(f))),first=mins(d.first_tee),last=mins(d.last_tee),iv=Number(d.interval),start=mins(d.break_start),end=mins(d.break_end),finish=unchangedSchedule(d)?e.event_end:last+iv,max=Number(d.max_players),msg=$('#capacity');
   const opening=shiftDate(d.date,-Number(d.opens_days)),firstEpoch=sydneyEpoch(d.date+'T'+d.first_tee),closeEpoch=firstEpoch-Math.round(Number(d.closes_hours)*60)*60000;
   const closes=Number.isFinite(closeEpoch)?sydneyLocal(closeEpoch):'';
   $('#opening-date').textContent=opening?dateLabel(opening)+' '+opening.slice(0,4):'—';
   $('#closing-date').textContent=closes?localLabel(closes):'—';
   const opensEpoch=sydneyEpoch(opening+'T'+d.opens_time);
   $('#timing-note').textContent=(!Number.isFinite(opensEpoch)||!Number.isFinite(closeEpoch)||opensEpoch>=closeEpoch||closeEpoch>firstEpoch)?'Check booking opening and closing times: opening must come before closing.':'';
-  if(!Number.isFinite(first)||!Number.isFinite(last)||!Number.isInteger(iv)||iv<1||iv>120||last<first||(last-first)%iv!==0||finish>1439||!Number.isInteger(max)||max<1||max>12){msg.textContent='Check tee times, interval, and maximum players. Last tee must fall on the interval, with the final interval before midnight.';return}
+  if(!Number.isFinite(first)||!Number.isFinite(last)||!Number.isInteger(iv)||iv<1||iv>120||last<first||(last-first)%iv!==0||finish>1439||!Number.isInteger(max)||max<1||max>12){msg.textContent='Check tee times, interval, and maximum players. The last tee must be on or after the first, with the final interval before midnight.';return}
   if(Number.isFinite(start)!==Number.isFinite(end)||(Number.isFinite(start)&&!(first<start&&start<end&&end<finish&&(last<start||last>=end)))){msg.textContent='Enter both break times inside the event, with no first or last tee during the break.';return}
   const both=d.start_hole==='both',groups=teeGroups({first_tee:first,last_tee:last,interval:iv,start_hole:Number(d.start_hole),both_tees:both,break_start:Number.isFinite(start)?start:null,break_end:end}).length;
   msg.innerHTML='<strong>'+groups+' tee times</strong><strong>'+groups*max+' maximum players</strong><span>'+(both?groups/2+' clock times · Hole 1 and 10 · ':'')+'Reserved until '+fmt(finish)+(Number.isFinite(start)?' · Break excluded':'')+'</span>';
  }
- f.addEventListener('input',calc);calc();
+ f.addEventListener('input',ev=>{if(ev.target.name==='last_tee')requestedLast=ev.target.value;calc()});
+ f.addEventListener('change',ev=>{
+   if(ev.target.name==='last_tee')requestedLast=ev.target.value;
+   if(['first_tee','last_tee','interval'].includes(ev.target.name)){align(Object.fromEntries(new FormData(f)),true);calc()}
+ });
+ calc();
  bindForm('#event-form',async d=>{
+  align(d,true);
   if(unchangedSchedule(d))d.event_end=fmt(e.event_end);
   if(!isEdit){await api('admin/event/create',d);state.month=d.date.slice(0,7);state.adminMonth=state.month;state.date=d.date;state.course='';await after(Number(d.repeat)>1?d.repeat+' weekly events created.':'Event created.',false);return}
   d.id=id;const preview=await api('admin/event/preview',d);d.revision=preview.revision;modal('Review event changes','<div class="form-stack"><p>'+preview.slots+' tee times · '+preview.max_capacity+' maximum players. '+preview.moved+' players reallocated to available groups if necessary.</p><div class="table-wrap"><table><thead><tr><th>Player</th><th>Original tee</th><th>Revised tee</th></tr></thead><tbody>'+preview.preview.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.from)+'</td><td>'+esc(p.to)+'</td></tr>').join('')+'</tbody></table></div><p class="form-note">Existing groups keep their slot positions where possible. All affected players will be notified. No bookings will be silently removed.</p><button class="btn" id="confirm-event">Save changes</button>'+btn('Back to editing','edit-event',id,'secondary')+'</div>');$('#confirm-event').addEventListener('click',async ev=>{ev.target.disabled=true;try{await api('admin/event/update',d);state.month=d.date.slice(0,7);state.adminMonth=state.month;state.date=d.date;await after('Event updated. Notification emails queued.')}catch(err){modalError(err)}finally{ev.target.disabled=false}})
