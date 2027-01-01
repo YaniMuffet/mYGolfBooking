@@ -1,7 +1,7 @@
 import * as C from '../../lib/core.js';
 const {all,one,run,stmt,guard,audit,mail,now,uuid,fail,clean,email,eventInput,slots,tee,eventStatus,open,message,hash,secret,eventPlan,asLocal}=C;
-const EVENT_COLS=['title','course','date','first_tee','last_tee','interval','event_end','opens_at','closes_at','start_at','end_at','start_hole','both_tees','break_start','break_end','holes','notes','status','max_players'];
-const insertEvent=(db,e,id=uuid(),seriesId=null)=>stmt(db,'INSERT INTO events(id,series_id,'+EVENT_COLS.join(',')+') VALUES('+Array(EVENT_COLS.length+2).fill('?').join(',')+')',id,seriesId,...EVENT_COLS.map(k=>e[k]));
+const EVENT_COLS=['title','course','date','first_tee','last_tee','interval','event_end','opens_at','closes_at','start_at','end_at','start_hole','both_tees','break_start','break_end','holes','notes','status','max_players','is_draft'];
+const insertEvent=(db,e,id=uuid(),seriesId=null,repeat=1)=>stmt(db,'INSERT INTO events(id,series_id,repeat_count,'+EVENT_COLS.join(',')+') VALUES('+Array(EVENT_COLS.length+3).fill('?').join(',')+')',id,seriesId,repeat,...EVENT_COLS.map(k=>e[k]));
 const cookie=(name,value,age)=>name+'='+value+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age='+age;
 const json=(v,status=200,headers={})=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...headers}});
 function getCookie(req,name){return (req.headers.get('Cookie')||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(name+'='))?.slice(name.length+1)}
@@ -10,7 +10,7 @@ async function rate(db,key,max,period){const bucket=Math.floor(now()/period);con
 const actor=(u,a)=>a?'admin':u.email;
 const permitted=(b,u,a)=>!!(a||u&&(b.email===u.email||(b.creator_email===u.email&&b.creator_access)));
 const privateBooking=(b,u,a)=>({...b,canManage:permitted(b,u,a),isOwner:!!(u&&b.email===u.email),canRevoke:!!(u&&b.email===u.email&&b.creator_email!==b.email&&b.creator_email!=='admin'&&b.creator_access),email:permitted(b,u,a)?b.email:undefined,creator_email:a||u&&b.creator_email===u.email?b.creator_email:undefined,creator_access:permitted(b,u,a)?b.creator_access:undefined});
-const publicEvent=e=>({...e,booking_status:eventStatus(e),tee_count:slots(e),max_capacity:slots(e)*e.max_players,tee_groups:C.teeGroups(e),opens_local:asLocal(e.opens_at),closes_local:asLocal(e.closes_at)});
+const publicEvent=e=>({...e,status:e.is_draft?'draft':e.status,booking_status:eventStatus(e),tee_count:slots(e),max_capacity:slots(e)*e.max_players,tee_groups:C.teeGroups(e),opens_local:asLocal(e.opens_at),closes_local:asLocal(e.closes_at)});
 async function event(db,id){const e=await one(db,'SELECT * FROM events WHERE id=?',id);if(!e)fail('Event not found',404);return e}
 const playerMail=(db,e,b,base,action)=>mail(db,b.email,'mYGolfBooking – '+action,message(e,b,base,action));
 const creatorMail=(db,e,b,base,action)=>b.creator_email!==b.email&&b.creator_access&&b.creator_email!=='admin'?[mail(db,b.creator_email,'mYGolfBooking – '+action,message(e,b,base,action))]:[];
@@ -138,11 +138,12 @@ export async function onRequest(ctx){
   if(path==='signout'&&post){const role=b.role==='admin'?'admin':'user',name=role==='admin'?'mg_admin':'mg_user',t=getCookie(req,name);if(t)await run(db,'DELETE FROM sessions WHERE hash=?',await hash(t));return json({ok:true},200,{'Set-Cookie':cookie(name,'',0)})}
   if(path==='events'&&!post){
     const month=url.searchParams.get('month')||asLocal(now()).slice(0,7);if(!/^\d{4}-\d{2}$/.test(month))fail('Invalid month');
-    const rows=await all(db,'SELECT e.*, (SELECT COUNT(*) FROM bookings WHERE event_id=e.id) AS booked, (SELECT COUNT(*) FROM waitlist WHERE event_id=e.id) AS waiting FROM events e WHERE date LIKE ? ORDER BY date,first_tee',month+'%');
+    const includeDrafts=!!a&&url.searchParams.get('include_drafts')==='1';
+    const rows=await all(db,'SELECT e.*, (SELECT COUNT(*) FROM bookings WHERE event_id=e.id) AS booked, (SELECT COUNT(*) FROM waitlist WHERE event_id=e.id) AS waiting FROM events e WHERE date LIKE ?'+(includeDrafts?'':' AND is_draft=0')+' ORDER BY date,first_tee',month+'%');
     return json({events:rows.map(publicEvent)});
   }
   if(path==='event'&&!post){
-    const e=await event(db,url.searchParams.get('id')),bs=await all(db,'SELECT * FROM bookings WHERE event_id=? ORDER BY slot,created_at,id',e.id),ws=await all(db,'SELECT * FROM waitlist WHERE event_id=? ORDER BY created_at',e.id);
+    const e=await event(db,url.searchParams.get('id'));if(e.is_draft&&!a)fail('Event not found',404);const bs=await all(db,'SELECT * FROM bookings WHERE event_id=? ORDER BY slot,created_at,id',e.id),ws=await all(db,'SELECT * FROM waitlist WHERE event_id=? ORDER BY created_at',e.id);
     return json({event:publicEvent(e),bookings:bs.map(x=>privateBooking(x,u,a)),waiting:ws.map(w=>({id:w.id,name:w.name,canManage:!!(a||u&&w.email===u.email),email:a||u&&w.email===u.email?w.email:undefined}))});
   }
   if(path==='mine'&&!post){
@@ -150,7 +151,7 @@ export async function onRequest(ctx){
     return json({bookings:await all(db,'SELECT b.*,e.title,e.course,e.date,e.first_tee,e.last_tee,e.interval,e.start_hole,e.both_tees,e.break_start,e.break_end,e.status,e.closes_at,e.opens_at,e.end_at FROM bookings b JOIN events e ON e.id=b.event_id WHERE b.email=? OR (b.creator_email=? AND b.creator_access=1) ORDER BY e.date DESC,b.slot',u.email,u.email),waiting:await all(db,'SELECT w.*,e.title,e.date,e.course FROM waitlist w JOIN events e ON e.id=w.event_id WHERE w.email=? ORDER BY e.date DESC',u.email)});
   }
   if(path==='book'&&post){
-    auth();const e=await event(db,b.event_id);if(!a)open(e);else if(e.status==='cancelled')fail('Event is cancelled');
+    auth();const e=await event(db,b.event_id);if(!a)open(e);else if(e.status==='cancelled')fail(e.is_draft?'Draft events are not open for bookings':'Event is cancelled');
     const slot=Number(b.slot);if(!Number.isInteger(slot)||slot<0||slot>=slots(e))fail('Invalid tee time');
     if(!Array.isArray(b.players)||!b.players.length||b.players.length>e.max_players)fail('Enter between 1 and '+e.max_players+' players');
     if(!a)await rate(db,'book:'+await hash(u.email),30,3600);
@@ -185,7 +186,7 @@ export async function onRequest(ctx){
     admin();const repeat=Number(b.repeat||1);if(!Number.isInteger(repeat)||repeat<1||repeat>12)fail('Create between 1 and 12 weekly events');
     const inputs=weeklyInputs(b,repeat),events=inputs.map(eventInput);
     await checkEventConflicts(db,inputs,events);
-    const seriesId=events.length>1?uuid():null;const batch=[];for(const e of events){const id=uuid();batch.push(insertEvent(db,e,id,seriesId),audit(db,'admin','event created',{id,title:e.title,date:e.date,seriesId}))}
+    const seriesId=events.length>1?uuid():null;const batch=[];for(const e of events){const id=uuid();batch.push(insertEvent(db,e,id,seriesId,repeat),audit(db,'admin','event created',{id,title:e.title,date:e.date,seriesId,repeat}))}
     try{await commit(db,batch)}catch(err){if(err.message==='Events overlap')await checkEventConflicts(db,inputs,events);throw err}return json({ok:true});
   }
   if(path==='admin/event/related'&&!post){
@@ -199,10 +200,13 @@ export async function onRequest(ctx){
       if(Number(b.revision)!==olds[0].revision||olds.slice(1).some(old=>!b.revisions||Number(b.revisions[old.id])!==old.revision))fail('Events or bookings changed. Review the reschedule again.',409);
     }
     const bookings=await Promise.all(olds.map(old=>all(db,'SELECT * FROM bookings WHERE event_id=? ORDER BY slot,created_at,id',old.id)));
+    if(nexts.some(e=>e.is_draft)){
+      for(let i=0;i<olds.length;i++)if(nexts[i].is_draft&&(bookings[i].length||(await one(db,'SELECT COUNT(*) AS n FROM waitlist WHERE event_id=?',olds[i].id)).n))fail('Cannot save as draft: '+olds[i].date+' has bookings or waiting-list entries. Resolve these first.',409);
+    }
     const ids=olds.map(e=>e.id),minimumPlaces=Math.max(0,...bookings.map(bs=>bs.length));
     await checkEventConflicts(db,inputs,nexts,ids,minimumPlaces);
     const plans=olds.map((old,i)=>eventPlan(old,nexts[i],bookings[i]));
-    const summary=olds.map((old,i)=>({id:old.id,date:nexts[i].date,old_date:old.date,from:C.fmt(old.first_tee)+' – '+C.fmt(old.last_tee),to:C.fmt(nexts[i].first_tee)+' – '+C.fmt(nexts[i].last_tee),slots:slots(nexts[i]),max_capacity:slots(nexts[i])*nexts[i].max_players,moved:plans[i].moves.length}));
+    const summary=olds.map((old,i)=>({id:old.id,date:nexts[i].date,old_date:old.date,from:C.fmt(old.first_tee)+' – '+C.fmt(old.last_tee),to:C.fmt(nexts[i].first_tee)+' – '+C.fmt(nexts[i].last_tee),slots:slots(nexts[i]),max_capacity:slots(nexts[i])*nexts[i].max_players,status:nexts[i].is_draft?'Draft':nexts[i].status==='cancelled'?'Cancelled':'Active',moved:plans[i].moves.length}));
     if(path==='admin/event/preview')return json({revision:olds[0].revision,revisions:Object.fromEntries(olds.map(e=>[e.id,e.revision])),preview:plans.flatMap((plan,i)=>plan.preview.map(p=>({...p,date:nexts[i].date}))),events:summary,slots:summary[0].slots,max_capacity:summary[0].max_capacity,moved:summary.reduce((n,e)=>n+e.moved,0)});
     const batch=olds.flatMap(e=>guard(db,e));
     for(let i=0;i<olds.length;i++){
@@ -229,15 +233,24 @@ export async function onRequest(ctx){
     }
     await commit(db,batch);send();return json({ok:true,count:events.length});
   }
-  if(path==='admin/backup'&&!post){admin();const result=await db.batch(['events','bookings','waitlist'].map(t=>stmt(db,'SELECT * FROM '+t)));const [events,bookings,waitlist]=result.map(r=>r.results);return json({format:'mYGolfBooking-v6',exported_at:now(),events,bookings,waitlist})}
+  if(path==='admin/backup'&&!post){admin();const result=await db.batch(['events','bookings','waitlist'].map(t=>stmt(db,'SELECT * FROM '+t)));const [events,bookings,waitlist]=result.map(r=>r.results);return json({format:'mYGolfBooking-v8',exported_at:now(),events,bookings,waitlist})}
   if(path==='admin/restore'&&post){
-    admin();if(b.confirm!=='RESTORE'||!['mYGolfBooking-v1','mYGolfBooking-v2','mYGolfBooking-v3','mYGolfBooking-v6'].includes(b.backup?.format))fail('Select a valid backup and confirm RESTORE');
+    admin();if(b.confirm!=='RESTORE'||!['mYGolfBooking-v1','mYGolfBooking-v2','mYGolfBooking-v3','mYGolfBooking-v6','mYGolfBooking-v8'].includes(b.backup?.format))fail('Select a valid backup and confirm RESTORE');
     const data=b.backup;if(!['events','bookings','waitlist'].every(k=>Array.isArray(data[k])))fail('Invalid backup');
-    const tables={events:['id',...EVENT_COLS,'revision','series_id'],bookings:['id','event_id','slot','email','name','creator_email','creator_access','created_at','updated_at'],waitlist:['id','event_id','email','name','created_at']};
+    const tables={events:['id',...EVENT_COLS,'revision','series_id','repeat_count'],bookings:['id','event_id','slot','email','name','creator_email','creator_access','created_at','updated_at'],waitlist:['id','event_id','email','name','created_at']};
     // V1 backups used a single tee and no breaks.
     if(data.format==='mYGolfBooking-v1')data.events=data.events.map(e=>({...e,both_tees:0,break_start:null,break_end:null}));
     if(['mYGolfBooking-v1','mYGolfBooking-v2'].includes(data.format))data.events=data.events.map(e=>({...e,max_players:4}));
-    if(data.format!=='mYGolfBooking-v6')data.events=data.events.map(e=>({...e,series_id:null}));
+    if(!['mYGolfBooking-v6','mYGolfBooking-v8'].includes(data.format))data.events=data.events.map(e=>({...e,series_id:null}));
+    if(data.format!=='mYGolfBooking-v8'){
+      const counts=new Map();for(const e of data.events)if(e.series_id)counts.set(e.series_id,(counts.get(e.series_id)||0)+1);
+      data.events=data.events.map(e=>({...e,is_draft:0,repeat_count:counts.get(e.series_id)||1}));
+    }
+    const occupiedEvents=new Set([...data.bookings,...data.waitlist].map(b=>b.event_id));
+    for(const e of data.events){
+      if(!Number.isInteger(e.repeat_count)||e.repeat_count<1||e.repeat_count>12)fail('Invalid repeat count in backup');
+      if(e.is_draft&&occupiedEvents.has(e.id))fail('Draft events cannot contain bookings or waiting-list entries');
+    }
     for(const e of data.events)if(e.series_id!==null&&(typeof e.series_id!=='string'||!/^[-a-f0-9]{36}$/.test(e.series_id)))fail('Invalid event series in backup');
     for(const id of new Set(data.events.map(e=>e.series_id).filter(Boolean)))if(data.events.filter(e=>e.series_id===id).length>12)fail('Invalid event series in backup');
     // Validate canonical identity and times before restoring; database triggers enforce capacity and overlap.
