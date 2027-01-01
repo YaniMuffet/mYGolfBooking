@@ -5,3 +5,9 @@
 .calculated-date{display:block;min-height:42px;padding:10px;border-radius:8px;background:#f1f4f2;color:#184c31;font-weight:600;font-size:.9rem}
 
 #conflict-options[hidden]{display:none}
+
+.series-picker{border:1px solid var(--line);border-radius:10px;padding:12px;display:grid;gap:8px;min-width:0}
+.series-picker legend{font-weight:650;font-size:13px;color:var(--dark)}
+.series-picker .series-choice{display:flex;align-items:center;gap:10px;padding:6px 0}
+.series-choice input{width:20px;min-height:20px;height:20px;flex:none;accent-color:var(--green)}
+.series-choice small{display:block;color:var(--muted);font-weight:400}
