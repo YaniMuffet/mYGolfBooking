@@ -5,13 +5,18 @@ const insertEvent=(db,e,id=uuid(),seriesId=null,repeat=1)=>stmt(db,'INSERT INTO 
 const cookie=(name,value,age)=>name+'='+value+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age='+age;
 const json=(v,status=200,headers={})=>new Response(JSON.stringify(v),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...headers}});
 function getCookie(req,name){return (req.headers.get('Cookie')||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(name+'='))?.slice(name.length+1)}
-async function session(db,req,role){const t=getCookie(req,role==='admin'?'mg_admin':'mg_user');if(!t)return null;return one(db,'SELECT s.email,s.role,u.name FROM sessions s LEFT JOIN users u ON s.email=u.email WHERE hash=? AND role=? AND expires>?',await hash(t),role,now())}
+async function session(db,req,role){const t=getCookie(req,role==='admin'?'mg_admin':'mg_user');if(!t)return null;return one(db,'SELECT s.email,s.role,u.name,u.email_notifications FROM sessions s LEFT JOIN users u ON s.email=u.email WHERE hash=? AND role=? AND expires>? AND (s.role=\'admin\' OR u.verified=1)',await hash(t),role,now())}
 async function rate(db,key,max,period){const bucket=Math.floor(now()/period);const r=await one(db,'INSERT INTO rate_limits(key,bucket,hits) VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET hits=CASE WHEN bucket=excluded.bucket THEN hits+1 ELSE 1 END,bucket=excluded.bucket RETURNING hits',key,bucket);if(r.hits>max)fail('Too many attempts. Please try again later.',429)}
 const actor=(u,a)=>a?'admin':u.email;
 const permitted=(b,u,a)=>!!(a||u&&(b.email===u.email||(b.creator_email===u.email&&b.creator_access)));
 const privateBooking=(b,u,a)=>({...b,canManage:permitted(b,u,a),isOwner:!!(u&&b.email===u.email),canRevoke:!!(u&&b.email===u.email&&b.creator_email!==b.email&&b.creator_email!=='admin'&&b.creator_access),email:permitted(b,u,a)?b.email:undefined,creator_email:a||u&&b.creator_email===u.email?b.creator_email:undefined,creator_access:permitted(b,u,a)?b.creator_access:undefined});
 const publicEvent=e=>({...e,status:e.is_draft?'draft':e.status,booking_status:eventStatus(e),tee_count:slots(e),max_capacity:slots(e)*e.max_players,tee_groups:C.teeGroups(e),opens_local:asLocal(e.opens_at),closes_local:asLocal(e.closes_at)});
 async function event(db,id){const e=await one(db,'SELECT * FROM events WHERE id=?',id);if(!e)fail('Event not found',404);return e}
+// Explicitly choosing off or newly opting in discards obsolete queued mail for that address.
+const preferenceStatements=(db,em,enabled)=>[
+ stmt(db,'DELETE FROM outbox WHERE recipient=? AND sent_at IS NULL AND verification_id IS NULL AND (?=0 OR NOT EXISTS(SELECT 1 FROM users WHERE email=? AND email_notifications=1))',em,enabled,em),
+ stmt(db,'UPDATE users SET email_notifications=? WHERE email=?',enabled,em)
+];
 const dayBooking=(db,date,em)=>one(db,"SELECT 1 AS booked FROM bookings b JOIN events e ON e.id=b.event_id WHERE e.status='active' AND e.date=? AND b.email=? COLLATE NOCASE LIMIT 1",date,em);
 const playerMail=(db,e,b,base,action)=>mail(db,b.email,'mYGolfBooking – '+action,message(e,b,base,action));
 const creatorMail=(db,e,b,base,action)=>b.creator_email!==b.email&&b.creator_access&&b.creator_email!=='admin'?[mail(db,b.creator_email,'mYGolfBooking – '+action,message(e,b,base,action))]:[];
@@ -106,28 +111,66 @@ export async function onRequest(ctx){
   if(!db)fail('Database binding DB is not configured.',503);
   if(!['GET','POST'].includes(req.method))fail('Method not allowed',405);
   if(post){if(req.headers.get('Origin')!==url.origin)fail('Invalid request origin',403);if(!req.headers.get('Content-Type')?.includes('application/json'))fail('Expected JSON',415);const raw=await req.text();if(raw.length>3000000)fail('Request is too large',413);try{b=JSON.parse(raw)}catch{fail('Invalid JSON')}if(!b||typeof b!=='object'||Array.isArray(b))fail('Invalid request')}
+  await C.expirePending(db);
   const u=await session(db,req,'user'),a=await session(db,req,'admin');
   const admin=()=>{if(!a)fail('Admin access required',403)};
-  const auth=()=>{if(!u&&!a)fail('Verify your email first',401)};
+  const auth=()=>{if(!u&&!a)fail('Sign in with your name and email first',401)};
   const ip=req.headers.get('CF-Connecting-IP')||'unknown';
+  const enabled=C.mailEnabled(env);
   const send=()=>{if(ctx.waitUntil)ctx.waitUntil(C.flush(env).catch(()=>{}))};
-  if(path==='me'&&!post)return json({user:u?{email:u.email,name:u.name}:null,admin:!!a,emailConfigured:!!(env.RESEND_API_KEY&&env.MAIL_FROM)});
-  if(path==='verify/request'&&post){
-    if(!env.RESEND_API_KEY||!env.MAIL_FROM)fail('Email service is not configured. Ask the administrator.',503);
+  const notifyMail=(...args)=>enabled?[mail(...args)]:[];
+  const notifyBooking=(e,b,action)=>enabled?[playerMail(db,e,b,base,action),...creatorMail(db,e,b,base,action)]:[];
+  const notifyWaiting=e=>enabled?waitingMail(db,e,base):[];
+  if(path==='me'&&!post)return json({user:u?{email:u.email,name:u.name,emailNotifications:!!u.email_notifications}:null,admin:!!a,emailConfigured:C.mailConfigured(env),notificationsEnabled:enabled});
+  const signInSession=async(em,name,opt,batch=[])=>{
+    const token=secret(),old=getCookie(req,'mg_user');
+    batch.push(stmt(db,'UPDATE users SET name=? WHERE email=?',name,em));
+    if(opt!==null)batch.push(...preferenceStatements(db,em,opt?1:0));
+    if(old)batch.push(stmt(db,"DELETE FROM sessions WHERE hash=? AND role='user'",await hash(old)));
+    batch.push(stmt(db,"INSERT INTO sessions(hash,email,role,expires) VALUES(?,?,'user',?)",await hash(token),em,now()+90*86400));
+    await commit(db,batch);send();return json({ok:true},200,{'Set-Cookie':cookie('mg_user',token,90*86400)});
+  };
+  if(path==='player/signin'&&post){
     const em=email(b.email),name=clean(b.name,'player name');
-    await rate(db,'verify-ip:'+await hash(ip),12,3600);await rate(db,'verify-email:'+await hash(em),4,3600);
-    const token=secret();
-    await commit(db,[stmt(db,'DELETE FROM challenges WHERE expires<?',now()),stmt(db,'INSERT INTO challenges(hash,email,name,expires) VALUES(?,?,?,?)',await hash(token),em,name,now()+1200),mail(db,em,'mYGolfBooking – verify your email','Open this link within 20 minutes and confirm your email on the app:\n'+base+'/#verify='+token+'\n\nIf you did not request this link, ignore this message.')]);
-    send();return json({ok:true});
+    if(b.emailNotifications!==undefined&&typeof b.emailNotifications!=='boolean')fail('Choose whether to receive email notifications');
+    await rate(db,'signin-ip:'+await hash(ip),60,3600);await rate(db,'signin-email:'+await hash(em),12,3600);
+    const registered=await one(db,'SELECT verified FROM users WHERE email=?',em);
+    if(registered?.verified===1)return await signInSession(em,name,b.emailNotifications===true);
+    if(b.continueOnly===true)fail('Email not verified yet. Open the verification link in your inbox, then continue.',409);
+    if(!C.mailConfigured(env))fail('Email verification service is not configured. Ask the administrator.',503);
+    await rate(db,'verify-email:'+await hash(em),4,3600);
+    const request=await C.verificationRequest(db,em,name,now()+60*await C.verificationMinutes(db),base,b.emailNotifications===true?1:0);
+    await commit(db,[stmt(db,"INSERT INTO users(email,name,verified) VALUES(?,?,0) ON CONFLICT(email) DO NOTHING",em,name),...request.statements]);send();
+    return json({ok:true,verificationRequired:true,requestId:request.id,expires:request.expires});
+  }
+  if(path==='player/verification/cancel'&&post){
+    const id=clean(b.requestId,'verification request',100);
+    await commit(db,[stmt(db,'DELETE FROM outbox WHERE sent_at IS NULL AND verification_id IN (SELECT id FROM verification_requests WHERE id=? AND booking_id IS NULL)',id),stmt(db,'DELETE FROM verification_requests WHERE id=? AND booking_id IS NULL',id)]);return json({ok:true});
   }
   if(path==='verify/confirm'&&post){
     const token=clean(b.token,'verification token',64);if(!/^[a-f0-9]{64}$/.test(token))fail('Invalid verification link');
     await rate(db,'confirm:'+await hash(ip),30,900);
-    const h=await hash(token),ch=await one(db,'SELECT * FROM challenges WHERE hash=? AND expires>?',h,now());if(!ch)fail('Verification link expired or already used',410);
-    const sessionToken=secret();
-    await commit(db,[stmt(db,'INSERT INTO guard(ok) VALUES(EXISTS(SELECT 1 FROM challenges WHERE hash=? AND expires>?))',h,now()),stmt(db,'DELETE FROM guard'),stmt(db,'DELETE FROM challenges WHERE hash=?',h),stmt(db,'INSERT INTO users(email,name,verified) VALUES(?,?,1) ON CONFLICT(email) DO UPDATE SET name=excluded.name,verified=1',ch.email,ch.name),stmt(db,'INSERT INTO sessions(hash,email,role,expires) VALUES(?,?,\'user\',?)',await hash(sessionToken),ch.email,now()+90*86400)]);
-    return json({ok:true},200,{'Set-Cookie':cookie('mg_user',sessionToken,90*86400)});
+    const h=await hash(token),t=now();
+    const valid="hash=? AND expires>unixepoch() AND (booking_id IS NULL OR EXISTS(SELECT 1 FROM bookings b WHERE b.id=verification_requests.booking_id AND b.email=verification_requests.email AND b.pending_until>unixepoch()))";
+    const request=await one(db,'SELECT * FROM verification_requests WHERE '+valid,h);if(!request)fail('Verification link expired, cancelled or already used. Sign in again to request a new link.',410);
+    const pending=await all(db,'SELECT * FROM bookings WHERE email=? AND pending_until>?',request.email,t);
+    const batch=[stmt(db,'INSERT INTO guard(ok) VALUES(EXISTS(SELECT 1 FROM verification_requests WHERE '+valid+'))',h),stmt(db,'DELETE FROM guard'),
+      stmt(db,'INSERT INTO users(email,name,verified) VALUES(?,?,1) ON CONFLICT(email) DO UPDATE SET verified=1,name=excluded.name',request.email,request.name),
+      stmt(db,'UPDATE bookings SET pending_until=NULL,updated_at=? WHERE email=? AND pending_until>unixepoch()',t,request.email),
+      stmt(db,'DELETE FROM verification_requests WHERE email=?',request.email),
+      audit(db,request.email,'email verified',{confirmed:pending.length})];
+    batch.unshift(...pending.flatMap(p=>[stmt(db,'INSERT INTO guard(ok) VALUES(EXISTS(SELECT 1 FROM bookings WHERE id=? AND email=? AND pending_until>unixepoch()))',p.id,request.email),stmt(db,'DELETE FROM guard')]));
+    // Optional booking confirmations are separate from the mandatory verification email.
+    if(request.opt_in!==null)batch.push(...preferenceStatements(db,request.email,request.opt_in));
+    for(const p of pending){const e=await event(db,p.event_id);batch.push(...notifyBooking(e,p,'Booking confirmed'))}
+    return await signInSession(request.email,request.name,null,batch);
   }
+  if(path==='player/notifications'&&post){
+    if(!u)fail('Sign in with your name and email first',401);
+    if(typeof b.emailNotifications!=='boolean')fail('Choose whether to receive email notifications');
+    await commit(db,preferenceStatements(db,u.email,b.emailNotifications?1:0));return json({ok:true,emailNotifications:b.emailNotifications});
+  }
+  if(path==='verify/request'&&post)fail('Refresh the app and sign in with your name and email to request verification.',410);
   if(path==='admin/unlock'&&post){
     if(!env.ADMIN_PASSWORD)fail('Administrator password is not configured',503);
     await rate(db,'admin:'+await hash(ip),8,900);
@@ -158,29 +201,62 @@ export async function onRequest(ctx){
     if(!a)await rate(db,'book:'+await hash(u.email),30,3600);
     const ps=b.players.map(p=>({id:uuid(),event_id:e.id,slot,name:clean(p.name,'player name'),email:email(p.email),creator_email:u?.email||'admin',creator_access:1,created_at:now(),updated_at:now()}));if(new Set(ps.map(p=>p.email)).size!==ps.length)fail('Each player needs a different email');
     for(const p of ps)if(await dayBooking(db,e.date,p.email))fail(p.name+' already has a booking on '+e.date+'. Only one booking per player per day is allowed.',409);
-    const batch=[...guard(db,e)];for(const p of ps){batch.push(stmt(db,'INSERT INTO bookings(id,event_id,slot,name,email,creator_email,creator_access,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',p.id,p.event_id,p.slot,p.name,p.email,p.creator_email,p.creator_access,p.created_at,p.updated_at),playerMail(db,e,p,base,'Booking confirmed'),...creatorMail(db,e,p,base,'Booking confirmed'),audit(db,actor(u,a),'book',{id:p.id,event:e.id,player:p.email,slot}));}
-    await commit(db,batch);send();return json({ok:true});
+    const batch=[...guard(db,e)],minutes=await C.verificationMinutes(db);
+    for(const p of ps){
+      const registered=await one(db,'SELECT verified FROM users WHERE email=?',p.email),isPending=registered?.verified!==1,deadline=now()+minutes*60;
+      if(isPending){
+        if(!C.mailConfigured(env))fail('Email verification is unavailable. A new guest cannot be booked until the administrator configures email delivery.',503);
+        await rate(db,'guest-verify:'+await hash(p.email),4,3600);
+        const request=await C.verificationRequest(db,p.email,p.name,deadline,base,null,p.id);batch.push(stmt(db,"INSERT INTO users(email,name,verified) VALUES(?,?,0) ON CONFLICT(email) DO NOTHING",p.email,p.name),...request.statements);
+      }
+      batch.push(stmt(db,'INSERT INTO bookings(id,event_id,slot,name,email,creator_email,creator_access,created_at,updated_at,pending_until) VALUES(?,?,?,?,?,?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM users WHERE email=? AND verified=1) THEN NULL ELSE ? END)',p.id,p.event_id,p.slot,p.name,p.email,p.creator_email,p.creator_access,p.created_at,p.updated_at,p.email,deadline),...(!isPending?notifyBooking(e,p,'Booking confirmed'):[]),audit(db,actor(u,a),isPending?'book pending verification':'book',{id:p.id,event:e.id,player:p.email,slot}));
+    }
+    await commit(db,batch);send();
+    const actual=await all(db,'SELECT pending_until FROM bookings WHERE id IN ('+ps.map(()=>'?').join(',')+')',...ps.map(p=>p.id));
+    return json({ok:true,pending:actual.filter(p=>p.pending_until!=null).length,confirmed:actual.filter(p=>p.pending_until==null).length,verificationHours:minutes/60});
   }
   if(['booking/edit','booking/delete','booking/revoke'].includes(path)&&post){
     auth();const old=await one(db,'SELECT * FROM bookings WHERE id=?',b.id);if(!old)fail('Booking not found',404);if(!permitted(old,u,a))fail('You cannot manage this booking',403);
-    const e=await event(db,old.event_id);if(!a&&path!=='booking/revoke')open(e);
-    const batch=[...guard(db,e)];let action;
+    const e=await event(db,old.event_id);const pending=old.pending_until!=null;
+    if(!a&&path!=='booking/revoke'&&(!pending||e.status!=='active'))open(e);
+    const batch=[...guard(db,e)];if(pending)batch.push(stmt(db,'INSERT INTO guard(ok) VALUES(EXISTS(SELECT 1 FROM bookings WHERE id=? AND pending_until>unixepoch()))',old.id),stmt(db,'DELETE FROM guard'));let action;
     if(path==='booking/revoke'){
       if(!u||old.email!==u.email)fail('Only the player can revoke creator access',403);
       action='Creator access removed';batch.push(stmt(db,'UPDATE bookings SET creator_access=0,updated_at=? WHERE id=?',now(),old.id));
     }else if(path==='booking/delete'){
-      action='Booking cancelled';batch.push(stmt(db,'DELETE FROM bookings WHERE id=?',old.id),playerMail(db,e,old,base,action),...creatorMail(db,e,old,base,action),...await waitingMail(db,e,base));
+      action='Booking cancelled';batch.push(stmt(db,'DELETE FROM verification_requests WHERE booking_id=?',old.id),stmt(db,'DELETE FROM bookings WHERE id=?',old.id),...notifyBooking(e,old,action),...await notifyWaiting(e));
     }else{
       const slot=Number(b.slot),name=clean(b.name,'name');if(!Number.isInteger(slot)||slot<0||slot>=slots(e))fail('Invalid tee time');
-      const next={...old,slot,name};action='Booking updated';batch.push(stmt(db,'UPDATE bookings SET slot=?,name=?,updated_at=? WHERE id=?',slot,name,now(),old.id),playerMail(db,e,next,base,action),...creatorMail(db,e,next,base,action));if(slot!==old.slot)batch.push(...await waitingMail(db,e,base));
+      if(!a&&slot!==old.slot)open(e);
+      const em=b.email===undefined?old.email:email(b.email),emailChanged=em!==old.email;
+      if(emailChanged&&!pending)fail('A confirmed booking email cannot be changed. Cancel and rebook if needed.',409);
+      if(emailChanged){
+        if(await dayBooking(db,e.date,em))fail('This email already has a booking on this date',409);
+        const registered=await one(db,'SELECT verified FROM users WHERE email=?',em),newPending=registered?.verified!==1,deadline=now()+60*await C.verificationMinutes(db);
+        if(newPending){
+          if(!C.mailConfigured(env))fail('Email verification service is not configured. Ask the administrator.',503);
+          await rate(db,'guest-verify:'+await hash(em),4,3600);
+        }
+        batch.push(stmt(db,'DELETE FROM verification_requests WHERE booking_id=?',old.id));
+        if(newPending){const request=await C.verificationRequest(db,em,name,deadline,base,null,old.id);batch.push(stmt(db,"INSERT INTO users(email,name,verified) VALUES(?,?,0) ON CONFLICT(email) DO NOTHING",em,name),...request.statements)}
+        batch.push(stmt(db,'UPDATE bookings SET slot=?,name=?,email=?,pending_until=CASE WHEN EXISTS(SELECT 1 FROM users WHERE email=? AND verified=1) THEN NULL ELSE ? END,updated_at=? WHERE id=?',slot,name,em,em,deadline,now(),old.id));
+        action=newPending?'Pending booking email corrected':'Booking confirmed';
+        if(!newPending)batch.push(...notifyBooking(e,{...old,slot,name,email:em},action));
+      }else{
+        const next={...old,slot,name};action=pending?'Pending booking updated':'Booking updated';
+        batch.push(stmt(db,'UPDATE bookings SET slot=?,name=?,updated_at=? WHERE id=?',slot,name,now(),old.id));
+        if(pending)batch.push(stmt(db,'UPDATE verification_requests SET name=? WHERE booking_id=?',name,old.id),stmt(db,'UPDATE users SET name=? WHERE email=? AND verified=0',name,old.email));
+        else batch.push(...notifyBooking(e,next,action));
+      }
+      if(slot!==old.slot)batch.push(...await notifyWaiting(e));
     }
     batch.push(audit(db,actor(u,a),action,{id:old.id,event:e.id}));await commit(db,batch);send();return json({ok:true});
   }
   if(path==='waitlist/join'&&post){
-    if(!u)fail('Verify your email first',401);const e=await event(db,b.event_id);open(e);
+    if(!u)fail('Sign in with your name and email first',401);const e=await event(db,b.event_id);open(e);
     if(await dayBooking(db,e.date,u.email))fail('You already have a booking on '+e.date+'. Only one booking per player per day is allowed.',409);
     const n=await one(db,'SELECT COUNT(*) AS n FROM bookings WHERE event_id=?',e.id);if(n.n<slots(e)*e.max_players)fail('A tee place is available. Book directly.',409);
-    await commit(db,[...guard(db,e),stmt(db,'INSERT INTO waitlist(id,event_id,email,name,created_at) VALUES(?,?,?,?,?)',uuid(),e.id,u.email,u.name,now()),mail(db,u.email,'mYGolfBooking – waiting list','You are on the waiting list for '+e.title+' on '+e.date+'. We will notify you if a place becomes available. '+base)]);send();return json({ok:true});
+    await commit(db,[...guard(db,e),stmt(db,'INSERT INTO waitlist(id,event_id,email,name,created_at) VALUES(?,?,?,?,?)',uuid(),e.id,u.email,u.name,now()),...notifyMail(db,u.email,'mYGolfBooking – waiting list','You are on the waiting list for '+e.title+' on '+e.date+'. We will notify you if a place becomes available. '+base)]);send();return json({ok:true});
   }
   if(path==='waitlist/delete'&&post){
     auth();const w=await one(db,'SELECT * FROM waitlist WHERE id=?',b.id);if(!w)fail('Waiting list entry not found',404);if(!a&&w.email!==u.email)fail('Not your waiting list entry',403);await run(db,'DELETE FROM waitlist WHERE id=?',w.id);return json({ok:true});
@@ -223,10 +299,10 @@ export async function onRequest(ctx){
       const old=olds[i],next=nexts[i],bs=bookings[i],plan=plans[i];
       for(const p of plan.moves)batch.push(stmt(db,'DELETE FROM bookings WHERE id=?',p.id));
       batch.push(stmt(db,'UPDATE events SET '+EVENT_COLS.map(k=>k+'=?').join(',')+',revision=revision+1 WHERE id=?',...EVENT_COLS.map(k=>next[k]),old.id));
-      for(const p of plan.moves)batch.push(stmt(db,'INSERT INTO bookings(id,event_id,slot,name,email,creator_email,creator_access,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',p.id,p.event_id,p.slot,p.name,p.email,p.creator_email,p.creator_access,p.created_at,now()));
+      for(const p of plan.moves)batch.push(stmt(db,'INSERT INTO bookings(id,event_id,slot,name,email,creator_email,creator_access,created_at,updated_at,pending_until) VALUES(?,?,?,?,?,?,?,?,?,?)',p.id,p.event_id,p.slot,p.name,p.email,p.creator_email,p.creator_access,p.created_at,now(),p.pending_until));
       const changed=EVENT_COLS.some(k=>old[k]!==next[k]);
-      if(changed)for(const p of bs){const updated=plan.moves.find(x=>x.id===p.id)||p,action=next.status==='cancelled'?'Event cancelled':'Event details updated';batch.push(playerMail(db,next,updated,base,action),...creatorMail(db,next,updated,base,action))}
-      if(changed){const ws=await all(db,'SELECT email FROM waitlist WHERE event_id=?',old.id);for(const w of ws)batch.push(mail(db,w.email,'mYGolfBooking – event updated',next.title+' on '+next.date+' has changed ('+next.status+'). Check details: '+base));}
+      if(changed)for(const p of bs){if(p.pending_until!=null)continue;const updated=plan.moves.find(x=>x.id===p.id)||p,action=next.status==='cancelled'?'Event cancelled':'Event details updated';batch.push(...notifyBooking(next,updated,action))}
+      if(changed){const ws=await all(db,'SELECT email FROM waitlist WHERE event_id=?',old.id);for(const w of ws)batch.push(...notifyMail(db,w.email,'mYGolfBooking – event updated',next.title+' on '+next.date+' has changed ('+next.status+'). Check details: '+base));}
       batch.push(audit(db,'admin','event updated',{id:old.id,moved:plan.moves.length}));
     }
     try{await commit(db,batch)}catch(err){if(err.message==='Events overlap')await checkEventConflicts(db,inputs,nexts,ids,minimumPlaces);throw err}send();return json({ok:true,count:olds.length});
@@ -237,22 +313,22 @@ export async function onRequest(ctx){
     if(b.revisions&&events.some(e=>Number(b.revisions[e.id])!==e.revision))fail('Events or bookings changed. Review the deletion again.',409);
     for(const e of events){
       const bs=await all(db,'SELECT * FROM bookings WHERE event_id=?',e.id),ws=await all(db,'SELECT * FROM waitlist WHERE event_id=?',e.id);
-      for(const p of bs)batch.push(playerMail(db,e,p,base,'Event deleted and booking cancelled'),...creatorMail(db,e,p,base,'Event deleted and booking cancelled'));
-      for(const w of ws)batch.push(mail(db,w.email,'mYGolfBooking – event deleted',e.title+' on '+e.date+' has been deleted. '+base));
+      for(const p of bs)batch.push(...notifyBooking(e,p,'Event deleted and booking cancelled'));
+      for(const w of ws)batch.push(...notifyMail(db,w.email,'mYGolfBooking – event deleted',e.title+' on '+e.date+' has been deleted. '+base));
       batch.push(stmt(db,'DELETE FROM events WHERE id=?',e.id),audit(db,'admin','event deleted',{id:e.id,bookings:bs.length}));
     }
     await commit(db,batch);send();return json({ok:true,count:events.length});
   }
-  if(path==='admin/backup'&&!post){admin();const result=await db.batch(['events','bookings','waitlist'].map(t=>stmt(db,'SELECT * FROM '+t)));const [events,bookings,waitlist]=result.map(r=>r.results);return json({format:'mYGolfBooking-v8',exported_at:now(),events,bookings,waitlist})}
+  if(path==='admin/backup'&&!post){admin();const result=await db.batch(['events','bookings','waitlist'].map(t=>stmt(db,'SELECT * FROM '+t)));const [events,bookings,waitlist]=result.map(r=>r.results);return json({format:'mYGolfBooking-v15',exported_at:now(),events,bookings,waitlist})}
   if(path==='admin/restore'&&post){
-    admin();if(b.confirm!=='RESTORE'||!['mYGolfBooking-v1','mYGolfBooking-v2','mYGolfBooking-v3','mYGolfBooking-v6','mYGolfBooking-v8'].includes(b.backup?.format))fail('Select a valid backup and confirm RESTORE');
+    admin();if(b.confirm!=='RESTORE'||!['mYGolfBooking-v1','mYGolfBooking-v2','mYGolfBooking-v3','mYGolfBooking-v6','mYGolfBooking-v8','mYGolfBooking-v15'].includes(b.backup?.format))fail('Select a valid backup and confirm RESTORE');
     const data=b.backup;if(!['events','bookings','waitlist'].every(k=>Array.isArray(data[k])))fail('Invalid backup');
-    const tables={events:['id',...EVENT_COLS,'revision','series_id','repeat_count'],bookings:['id','event_id','slot','email','name','creator_email','creator_access','created_at','updated_at'],waitlist:['id','event_id','email','name','created_at']};
+    const tables={events:['id',...EVENT_COLS,'revision','series_id','repeat_count'],bookings:['id','event_id','slot','email','name','creator_email','creator_access','created_at','updated_at','pending_until'],waitlist:['id','event_id','email','name','created_at']};
     // V1 backups used a single tee and no breaks.
     if(data.format==='mYGolfBooking-v1')data.events=data.events.map(e=>({...e,both_tees:0,break_start:null,break_end:null}));
     if(['mYGolfBooking-v1','mYGolfBooking-v2'].includes(data.format))data.events=data.events.map(e=>({...e,max_players:4}));
-    if(!['mYGolfBooking-v6','mYGolfBooking-v8'].includes(data.format))data.events=data.events.map(e=>({...e,series_id:null}));
-    if(data.format!=='mYGolfBooking-v8'){
+    if(!['mYGolfBooking-v6','mYGolfBooking-v8','mYGolfBooking-v15'].includes(data.format))data.events=data.events.map(e=>({...e,series_id:null}));
+    if(!['mYGolfBooking-v8','mYGolfBooking-v15'].includes(data.format)){
       const counts=new Map();for(const e of data.events)if(e.series_id)counts.set(e.series_id,(counts.get(e.series_id)||0)+1);
       data.events=data.events.map(e=>({...e,is_draft:0,repeat_count:counts.get(e.series_id)||1}));
     }
@@ -267,11 +343,36 @@ export async function onRequest(ctx){
     for(const e of data.events){const validated=eventInput({...e,first_tee:C.fmt(e.first_tee),last_tee:C.fmt(e.last_tee),event_end:C.fmt(e.event_end),break_start:e.break_start==null?'':C.fmt(e.break_start),break_end:e.break_end==null?'':C.fmt(e.break_end),opens_at:asLocal(e.opens_at),closes_at:asLocal(e.closes_at)});if(EVENT_COLS.some(k=>validated[k]!==e[k]))fail('Invalid event in backup')}
     for(const p of [...data.bookings,...data.waitlist]){if(email(p.email)!==p.email||clean(p.name,'player name')!==p.name)fail('Invalid player in backup')}
     for(const p of data.bookings)if(p.creator_email!=='admin'&&email(p.creator_email)!==p.creator_email)fail('Invalid creator email');
-    const batch=[stmt(db,'DELETE FROM waitlist'),stmt(db,'DELETE FROM bookings'),stmt(db,'DELETE FROM events'),stmt(db,'DELETE FROM reminders'),stmt(db,"DELETE FROM outbox WHERE sent_at IS NULL AND subject<>'mYGolfBooking – verify your email'")];
+    for(const p of data.bookings)if(p.pending_until!=null&&(!Number.isSafeInteger(p.pending_until)||p.pending_until<=0))fail('Invalid pending booking deadline in backup');
+    data.bookings=data.bookings.filter(p=>p.pending_until==null||p.pending_until>now()).map(p=>({...p,pending_until:p.pending_until??null}));
+    const invitations=[];
+    for(const p of data.bookings)if(p.pending_until!=null){
+      if((await one(db,'SELECT verified FROM users WHERE email=?',p.email))?.verified===1)p.pending_until=null;
+      else{if(!C.mailConfigured(env))fail('Configure email delivery before restoring pending bookings',503);const request=await C.verificationRequest(db,p.email,p.name,p.pending_until,base,null,p.id);invitations.push(...request.statements)}
+    }
+    const batch=[stmt(db,'DELETE FROM waitlist'),stmt(db,'DELETE FROM bookings'),stmt(db,'DELETE FROM events'),stmt(db,'DELETE FROM reminders'),stmt(db,"DELETE FROM outbox WHERE sent_at IS NULL AND (verification_id IS NULL OR verification_id IN (SELECT id FROM verification_requests WHERE booking_id IS NOT NULL))"),stmt(db,'DELETE FROM verification_requests WHERE booking_id IS NOT NULL')];
     for(const [table,cols] of Object.entries(tables))batch.push(stmt(db,'INSERT INTO '+table+'('+cols.join(',')+') SELECT '+cols.map(c=>"json_extract(value, '$."+c+"')").join(',')+' FROM json_each(?)',JSON.stringify(data[table])));
-    batch.push(audit(db,'admin','backup restored',{events:data.events.length,bookings:data.bookings.length}));await commit(db,batch);return json({ok:true});
+    batch.push(...invitations,audit(db,'admin','backup restored',{events:data.events.length,bookings:data.bookings.length}));await commit(db,batch);return json({ok:true});
   }
-  if(path==='admin/mail'&&!post){admin();return json({configured:!!(env.RESEND_API_KEY&&env.MAIL_FROM),pending:await one(db,'SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL'),failed:await all(db,'SELECT subject,attempts,last_error FROM outbox WHERE last_error IS NOT NULL AND sent_at IS NULL ORDER BY created_at DESC LIMIT 20')})}
+  if(path==='admin/verification-settings'&&!post){admin();return json({hours:(await C.verificationMinutes(db))/60})}
+  if(path==='admin/verification-settings'&&post){
+    admin();const minutes=Number(b.hours)*60;if(!Number.isInteger(minutes)||minutes<15||minutes>4320)fail('Enter a verification window between 0.25 and 72 hours');
+    await run(db,"INSERT INTO app_settings(key,value) VALUES('verification_minutes',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",minutes);
+    return json({ok:true,hours:minutes/60});
+  }
+  if(path==='admin/unverified'&&!post){
+    admin();const rows=await all(db,"WITH candidates AS (SELECT email FROM users WHERE verified=0 UNION SELECT email FROM verification_requests WHERE expires>unixepoch() UNION SELECT email FROM bookings WHERE pending_until IS NOT NULL) SELECT c.email,COALESCE((SELECT name FROM users WHERE email=c.email),(SELECT name FROM verification_requests WHERE email=c.email ORDER BY expires DESC LIMIT 1),(SELECT name FROM bookings WHERE email=c.email LIMIT 1),'') AS name,(SELECT COUNT(*) FROM bookings WHERE email=c.email AND pending_until IS NOT NULL) AS pending,(SELECT COUNT(*) FROM bookings WHERE email=c.email AND pending_until IS NULL) AS confirmed,(SELECT COUNT(*) FROM verification_requests WHERE email=c.email AND expires>unixepoch()) AS requests FROM candidates c WHERE NOT EXISTS(SELECT 1 FROM users WHERE email=c.email AND verified=1) ORDER BY c.email");
+    return json({users:rows});
+  }
+  if(path==='admin/unverified/delete'&&post){
+    admin();const em=email(b.email);if(b.confirm!=='DELETE')fail('Confirm cleanup');
+    if((await one(db,'SELECT verified FROM users WHERE email=?',em))?.verified===1)fail('This player has already verified. Refresh the list.',409);
+    await commit(db,[stmt(db,'INSERT INTO guard(ok) VALUES(NOT EXISTS(SELECT 1 FROM users WHERE email=? AND verified=1))',em),stmt(db,'DELETE FROM guard'),stmt(db,'DELETE FROM outbox WHERE recipient=? AND sent_at IS NULL',em),stmt(db,'DELETE FROM verification_requests WHERE email=?',em),stmt(db,'DELETE FROM bookings WHERE email=? AND pending_until IS NOT NULL',em),stmt(db,'DELETE FROM sessions WHERE email=? AND role=\'user\'',em),stmt(db,'DELETE FROM users WHERE email=? AND verified=0',em),audit(db,'admin','unverified player cleaned',{email:em})]);return json({ok:true});
+  }
+  if(path==='admin/mail'&&!post){
+    admin();const filter="sent_at IS NULL AND ((verification_id IS NOT NULL AND "+C.validVerification+") OR (verification_id IS NULL AND subject<>'mYGolfBooking – verify your email' AND EXISTS(SELECT 1 FROM users WHERE email=outbox.recipient AND email_notifications=1)))";
+    return json({configured:C.mailConfigured(env),enabled,pending:await one(db,'SELECT COUNT(*) AS n FROM outbox WHERE '+filter),verificationPending:await one(db,'SELECT COUNT(*) AS n FROM outbox WHERE '+filter+' AND verification_id IS NOT NULL'),failed:await all(db,'SELECT recipient,subject,attempts,last_error FROM outbox WHERE '+filter+' AND last_error IS NOT NULL ORDER BY created_at DESC LIMIT 20')});
+  }
   if(path==='admin/mail/retry'&&post){admin();return json(await C.flush(env,20))}
   if(path==='admin/audit'&&!post){admin();return json({rows:await all(db,'SELECT * FROM audit ORDER BY id DESC LIMIT 100')})}
   fail('Endpoint not found',404);
