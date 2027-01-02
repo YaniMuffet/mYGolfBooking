@@ -5,6 +5,10 @@ workers_dev = false
 [triggers]
 crons = ["*/5 * * * *"]
 [vars]
+EMAIL_NOTIFICATIONS = "false"
+# EMAIL_PROVIDER = "gmail"
+# GMAIL_FROM = "SENDER@gmail.com"
+# Set GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN using Worker secrets, not in this file.
 APP_ORIGIN = "https://mygolfbooking.pages.dev"
 MAIL_FROM = "mYGolfBooking <bookings@YOUR-VERIFIED-DOMAIN>"
 [[d1_databases]]
