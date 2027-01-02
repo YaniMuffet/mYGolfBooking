@@ -3,11 +3,18 @@ import assert from 'node:assert/strict';
 import {onRequest} from '../functions/api/[[path]].js';
 import {LocalDB} from './local-db.js';
 import {now,asLocal,localToEpoch,hash,secret,fmt,eventPlan} from '../lib/core.js';
-const db=new LocalDB(),env={DB:db,ADMIN_PASSWORD:'a-long-test-password',APP_ORIGIN:'https://test.local'};
+const db=new LocalDB(),env={DB:db,ADMIN_PASSWORD:'a-long-test-password',APP_ORIGIN:'https://test.local',EMAIL_NOTIFICATIONS:'true',RESEND_API_KEY:'mock-only',MAIL_FROM:'mYGolfBooking <test@example.com>'};
 const base=env.APP_ORIGIN;
 let admin='',alice='',bob='',charlie='',eventId='',revision=0,bookingId='';
 async function call(path,data,cookie=''){const headers={Cookie:cookie};if(data!==undefined)Object.assign(headers,{Origin:base,'Content-Type':'application/json'});const r=await onRequest({env,request:new Request(base+'/api/'+path,{method:data===undefined?'GET':'POST',headers,body:data===undefined?undefined:JSON.stringify(data)})});let body=await r.json();return {status:r.status,body,cookie:r.headers.get('set-cookie')?.split(';')[0]}}
-async function user(email,name){const t=secret();db.db.prepare('INSERT INTO users(email,name,verified) VALUES(?,?,1)').run(email,name);db.db.prepare("INSERT INTO sessions(hash,email,role,expires) VALUES(?,?,'user',?)").run(await hash(t),email,now()+86400);return 'mg_user='+t}
+async function user(email,name){const t=secret();db.db.prepare('INSERT INTO users(email,name,verified,email_notifications) VALUES(?,?,1,1)').run(email,name);db.db.prepare("INSERT INTO sessions(hash,email,role,expires) VALUES(?,?,'user',?)").run(await hash(t),email,now()+86400);return 'mg_user='+t}
+const latestToken=em=>db.db.prepare("SELECT body FROM outbox WHERE recipient=? AND verification_id IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(em)?.body.match(/#verify=([a-f0-9]{64})/)?.[1];
+async function verifyPlayer(name,em,emailNotifications=false){
+ const r=await call('player/signin',{name,email:em,emailNotifications});
+ if(!r.body.verificationRequired)return r;
+ const token=latestToken(em);assert.ok(token);
+ return call('verify/confirm',{token});
+}
 const tomorrow=asLocal(now()+2*86400).slice(0,10), month=tomorrow.slice(0,7);
 const event={title:'Social golf',course:'North Course',date:tomorrow,first_tee:'07:00',last_tee:'07:16',interval:8,event_end:'12:00',opens_at:asLocal(now()-86400),closes_at:tomorrow+'T06:30',start_hole:1,holes:'18',status:'active',notes:'Bring clubs'};
 test('timezone and admin authentication',async()=>{
@@ -58,9 +65,22 @@ test('close window and enforce ownership; admin override; waitlist and release',
  const waiter=await user('wait@example.com','Waiter');assert.equal((await call('waitlist/join',{event_id:eventId},waiter)).status,200);
  assert.equal((await call('booking/delete',{id:bookingId},bob)).status,200);assert.ok(db.db.prepare("SELECT * FROM outbox WHERE recipient='wait@example.com' AND subject LIKE '%place may%'").get());
 });
-test('email verification token is one time and signout works',async()=>{
- const t=secret();db.db.prepare('INSERT INTO challenges(hash,email,name,expires) VALUES(?,?,?,?)').run(await hash(t),'verify@example.com','Verify',now()+100);
- let r=await call('verify/confirm',{token:t});assert.equal(r.status,200);assert.equal((await call('me',undefined,r.cookie)).body.user.email,'verify@example.com');assert.equal((await call('verify/confirm',{token:t})).status,410);assert.equal((await call('signout',{role:'user'},r.cookie)).status,200);assert.equal((await call('me',undefined,r.cookie)).body.user,null);
+test('first sign-in requires verification; registered email is the key and name is editable',async()=>{
+ let r=await call('player/signin',{name:'New Player',email:'NEW@example.com'});
+ assert.equal(r.status,200);assert.equal(r.body.verificationRequired,true);assert.equal(r.cookie,undefined);
+ assert.equal(db.db.prepare("SELECT verified FROM users WHERE email='new@example.com'").get().verified,0);
+ assert.equal((await call('player/signin',{name:'New Player',email:'new@example.com',continueOnly:true})).status,409);
+ const token=latestToken('new@example.com');assert.ok(token);
+ r=await call('verify/confirm',{token});assert.equal(r.status,200);
+ assert.equal((await call('me',undefined,r.cookie)).body.user.email,'new@example.com');
+ assert.equal(db.db.prepare("SELECT verified FROM users WHERE email='new@example.com'").get().verified,1);
+ assert.equal((await call('verify/confirm',{token})).status,410);
+ const renamed=await call('player/signin',{name:'Corrected Name',email:'new@example.com'});
+ assert.equal(renamed.status,200);assert.equal((await call('me',undefined,renamed.cookie)).body.user.name,'Corrected Name');
+ assert.equal((await call('player/signin',{name:'Alice',email:'alice@example.com'})).status,200);
+ assert.equal((await call('verify/request',{name:'New Player',email:'new@example.com'})).status,410);
+ assert.equal((await call('signout',{role:'user'},r.cookie)).status,200);
+ assert.equal((await call('me',undefined,r.cookie)).body.user,null);
 });
 test('backup/restore, recurring events, delete & audit',async()=>{
  let r=await call('admin/backup',undefined,admin);assert.equal(r.status,200);let backup=r.body;
@@ -71,13 +91,18 @@ test('backup/restore, recurring events, delete & audit',async()=>{
  assert.equal((await call('admin/event/create',{...event,repeat:2},admin)).status,200);
  assert.ok((await call('admin/audit',undefined,admin)).body.rows.length);
 });
-test('email verification request and queued provider delivery (mock)',async()=>{
+test('optional configured notifications are sent through existing provider (mock)',async()=>{
+ const {flush,mail,run}=await import('../lib/core.js'),fresh=new LocalDB(),mockEnv={...env,DB:fresh};
  const originalFetch=globalThis.fetch;const requests=[];globalThis.fetch=async(url,opts)=>{requests.push({url,headers:opts.headers,body:JSON.parse(opts.body)});return new Response(JSON.stringify({id:'mock'}),{status:200})};
- const wait=[];try{
-  const req=new Request(base+'/api/verify/request',{method:'POST',headers:{Origin:base,'Content-Type':'application/json','CF-Connecting-IP':'127.0.0.2'},body:JSON.stringify({email:'delivery@example.com',name:'Delivery Test'})});
-  const r=await onRequest({request:req,env:{...env,RESEND_API_KEY:'mock-only',MAIL_FROM:'mYGolfBooking <test@example.com>'},waitUntil:p=>wait.push(p)});assert.equal(r.status,200);await Promise.all(wait);
-  const verified=requests.find(x=>x.body.to[0]==='delivery@example.com');assert.ok(verified);assert.match(verified.body.text,/#verify=[a-f0-9]{64}/);
-  assert.ok(verified.headers['Idempotency-Key']);assert.ok(db.db.prepare("SELECT sent_at FROM outbox WHERE recipient='delivery@example.com'").get().sent_at);
+ try{
+  fresh.db.prepare("INSERT INTO users(email,name,email_notifications,verified) VALUES('delivery@example.com','Delivery',1,1),('old@example.com','Old',1,1)").run();
+  await fresh.batch([mail(fresh,'delivery@example.com','Booking notification','Booking confirmed'),mail(fresh,'old@example.com','mYGolfBooking – verify your email','Old link')]);
+  assert.equal((await flush({...mockEnv,EMAIL_NOTIFICATIONS:'false'})).sent,0);
+  assert.equal(requests.length,0);assert.equal(fresh.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n,1);
+  assert.equal((await flush(mockEnv)).sent,1);
+  assert.equal(requests[0].body.to[0],'delivery@example.com');assert.equal(requests[0].body.text,'Booking confirmed');
+  assert.ok(requests[0].headers['Idempotency-Key']);
+  assert.ok(fresh.db.prepare("SELECT sent_at FROM outbox WHERE recipient='delivery@example.com'").get().sent_at);
  }finally{globalThis.fetch=originalFetch}
 });
 test('strict origin and capacity constraint independent of client',async()=>{
@@ -85,4 +110,387 @@ test('strict origin and capacity constraint independent of client',async()=>{
  const e=db.db.prepare('SELECT id FROM events LIMIT 1').get();
  for(let i=0;i<4;i++)db.db.prepare('INSERT INTO bookings(id,event_id,slot,email,name,creator_email,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)').run('direct'+i,e.id,0,'direct'+i+'@example.com','Direct '+i,'admin',now(),now());
  assert.throws(()=>db.db.prepare('INSERT INTO bookings(id,event_id,slot,email,name,creator_email,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)').run('direct4',e.id,0,'direct4@example.com','Direct 4','admin',now(),now()),/Tee time already full/);
+});
+test('dual starts, break gap, separate capacity, preview and safe moves',async()=>{
+ const date=asLocal(now()+20*86400).slice(0,10);
+ const config={...event,date,title:'Two tee event',first_tee:'08:00',last_tee:'10:00',interval:10,event_end:'13:00',closes_at:date+'T07:30',start_hole:'both',break_start:'08:30',break_end:'09:30'};
+ let r=await call('admin/event/create',config,admin);assert.equal(r.status,200,JSON.stringify(r.body));
+ const id=(await call('events?month='+date.slice(0,7))).body.events.find(e=>e.title===config.title).id;
+ let e=(await call('event?id='+id)).body.event;
+ assert.equal(e.tee_count,14);
+ assert.deepEqual(e.tee_groups.slice(0,4),[{time:480,hole:1},{time:480,hole:10},{time:490,hole:1},{time:490,hole:10}]);
+ assert.equal(e.tee_groups[6].time,570);
+ assert.equal((await call('admin/event/create',{...config,title:'During break',start_hole:10,break_start:'',break_end:'',first_tee:'08:30',last_tee:'09:10',event_end:'09:30'},admin)).status,200);
+ assert.equal((await call('admin/event/create',{...config,title:'Beyond break',start_hole:1,break_start:'',break_end:'',first_tee:'09:20',last_tee:'09:30',event_end:'09:40'},admin)).status,409);
+ assert.equal((await call('admin/event/create',{...config,title:'Invalid break',break_end:''},admin)).status,400);
+ assert.equal((await call('admin/event/create',{...config,title:'Invalid break',break_end:'10:10'},admin)).status,400);
+ const players=(prefix,n)=>Array.from({length:n},(_,i)=>({name:prefix+i,email:prefix+i+'@example.com'}));
+ assert.equal((await call('book',{event_id:id,slot:0,players:players('hole1',4)},admin)).status,200);
+ await user('hole100@example.com','Hole 10');
+ assert.equal((await call('book',{event_id:id,slot:1,players:players('hole10',4)},admin)).status,200);
+ assert.equal((await call('book',{event_id:id,slot:0,players:players('extra',1)},admin)).status,409);
+ assert.equal((await call('book',{event_id:id,slot:14,players:players('extra',1)},admin)).status,400);
+ assert.match(db.db.prepare("SELECT body FROM outbox WHERE recipient='hole100@example.com'").get().body,/08:00 · Hole 10/);
+ r=await call('admin/event/preview',{...config,id,break_start:'',break_end:''},admin);assert.equal(r.status,409);
+ r=await call('admin/event/preview',{...config,id,start_hole:10},admin);assert.equal(r.status,200,JSON.stringify(r.body));
+ assert.ok(r.body.preview.every(p=>p.to.includes('Hole 10')));
+ const before=(await call('event?id='+id)).body.bookings.map(b=>b.id).sort();
+ r=await call('admin/event/update',{...config,id,start_hole:10,revision:r.body.revision},admin);assert.equal(r.status,200,JSON.stringify(r.body));
+ const after=(await call('event?id='+id)).body;assert.deepEqual(after.bookings.map(b=>b.id).sort(),before);assert.equal(after.event.tee_count,7);assert.equal(after.bookings.filter(b=>b.slot===0).length,4);
+ r=await call('admin/event/preview',{...config,id,start_hole:'both'},admin);assert.equal(r.status,200);
+ r=await call('admin/event/update',{...config,id,start_hole:'both',revision:r.body.revision},admin);assert.equal(r.status,200,JSON.stringify(r.body));
+ assert.deepEqual((await call('event?id='+id)).body.bookings.map(b=>b.id).sort(),before);
+ const backup=(await call('admin/backup',undefined,admin)).body;
+ assert.equal((await call('admin/restore',{backup,confirm:'RESTORE'},admin)).status,200);
+ assert.equal((await call('event?id='+id)).body.event.tee_count,14);
+});
+test('break after last tee keeps original capacity and accepts nested event',async()=>{
+ const date=asLocal(now()+30*86400).slice(0,10);
+ const config={...event,date,title:'Late break',first_tee:'08:00',last_tee:'08:20',interval:10,event_end:'14:00',closes_at:date+'T07:30',start_hole:1,break_start:'10:00',break_end:'12:00'};
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ const id=(await call('events?month='+date.slice(0,7))).body.events.find(e=>e.title===config.title).id;
+ const e=(await call('event?id='+id)).body.event;assert.equal(e.tee_count,3);
+ assert.equal((await call('book',{event_id:id,slot:2,players:[{name:'Late',email:'late@example.com'}]},admin)).status,200);
+ assert.equal((await call('admin/event/create',{...config,title:'Within late break',first_tee:'10:00',last_tee:'10:20',event_end:'12:00',break_start:'',break_end:''},admin)).status,200);
+});
+test('v3 calculated dates, repeats, capacity and break conflict protection',async()=>{
+ const date='2027-03-28';
+ const config={title:'V3 weekly',course:'Social group',date,first_tee:'08:00',last_tee:'10:00',interval:10,max_players:5,holes:'9',start_hole:'both',break_start:'08:30',break_end:'09:30',opens_days:6,opens_time:'09:30',closes_hours:1.5,repeat:2};
+ let r=await call('admin/event/create',config,admin);assert.equal(r.status,200,JSON.stringify(r.body));
+ const a=db.db.prepare("SELECT * FROM events WHERE title='V3 weekly' ORDER BY date").all();
+ assert.equal(a.length,2);assert.equal(a[0].event_end,610);assert.equal(a[0].max_players,5);
+ assert.equal(asLocal(a[0].opens_at),'2027-03-22T09:30');assert.equal(asLocal(a[1].opens_at),'2027-03-29T09:30');
+ assert.equal(asLocal(a[0].closes_at),'2027-03-28T06:30');assert.equal(asLocal(a[1].closes_at),'2027-04-04T06:30');
+ const e=(await call('event?id='+a[0].id)).body.event;assert.equal(e.tee_count,14);assert.equal(e.max_capacity,70);
+ const nested={...config,title:'Break event',repeat:1,start_hole:1,first_tee:'08:30',last_tee:'09:20',break_start:'',break_end:''};
+ assert.equal((await call('admin/event/create',nested,admin)).status,200);
+ assert.equal((await call('admin/event/create',{...nested,title:'Overlap',first_tee:'09:20',last_tee:'09:30'},admin)).status,409);
+ assert.equal((await call('admin/event/create',{...nested,date:'2027-03-21',title:'Atomic conflict',repeat:2},admin)).status,409);
+ assert.equal(db.db.prepare("SELECT COUNT(*) AS n FROM events WHERE title='Atomic conflict'").get().n,0);
+ const ps=Array.from({length:5},(_,i)=>({name:'Capacity '+i,email:'capacity'+i+'@example.com'}));
+ assert.equal((await call('book',{event_id:a[0].id,slot:0,players:ps},admin)).status,200);
+ assert.equal((await call('book',{event_id:a[0].id,slot:0,players:[{name:'Too many',email:'extra-v3@example.com'}]},admin)).status,409);
+ r=await call('admin/event/preview',{...config,id:a[0].id,max_players:2},admin);assert.equal(r.status,200,JSON.stringify(r.body));assert.equal(r.body.max_capacity,28);
+ assert.equal((await call('admin/event/update',{...config,id:a[0].id,max_players:2,revision:r.body.revision},admin)).status,200);
+ const after=(await call('event?id='+a[0].id)).body;assert.equal(after.bookings.length,5);
+ assert.ok(after.bookings.every(b=>after.bookings.filter(p=>p.slot===b.slot).length<=2));
+ assert.equal((await call('admin/event/create',{...config,date:'2027-05-01',repeat:1,max_players:0},admin)).status,400);
+ assert.equal((await call('admin/event/create',{...config,date:'2027-05-01',repeat:1,opens_days:0,opens_time:'09:30'},admin)).status,400);
+ const backup=(await call('admin/backup',undefined,admin)).body;assert.equal(backup.format,'mYGolfBooking-v15');
+ assert.equal((await call('admin/restore',{backup,confirm:'RESTORE'},admin)).status,200);
+ assert.equal((await call('event?id='+a[0].id)).body.event.max_players,2);
+});
+test('v4 last tee automatically rounds down from requested cutoff',async()=>{
+ const date='2027-07-20';
+ const config={title:'Rounded tee',course:'Test',date,first_tee:'08:00',last_tee:'10:00',interval:7,max_players:4,holes:'18',start_hole:'both',opens_days:6,opens_time:'00:00',closes_hours:0.5};
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ const e=db.db.prepare("SELECT * FROM events WHERE title='Rounded tee'").get();
+ assert.equal(fmt(e.last_tee),'09:59');assert.equal(fmt(e.event_end),'10:06');
+ const detail=(await call('event?id='+e.id)).body.event;
+ assert.equal(detail.tee_count,36);assert.equal(detail.max_capacity,144);
+ const exact={...config,title:'Exact cutoff',date:'2027-07-21',interval:10};
+ assert.equal((await call('admin/event/create',exact,admin)).status,200);
+ assert.equal(fmt(db.db.prepare("SELECT last_tee FROM events WHERE title='Exact cutoff'").get().last_tee),'10:00');
+ assert.equal((await call('admin/event/create',{...config,date:'2027-07-22',first_tee:'10:01'},admin)).status,400);
+ assert.equal((await call('admin/event/create',{...config,date:'2027-07-22',break_start:'09:50',break_end:'10:01'},admin)).status,400);
+});
+test('v5 conflict suggestions preserve interval, capacity, breaks and weekly dates',async()=>{
+ const config={title:'Occupied morning',course:'Test',date:'2027-08-02',first_tee:'09:00',last_tee:'09:50',interval:10,max_players:4,holes:'18',start_hole:1,opens_days:6,opens_time:'00:00',closes_hours:0.5};
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ assert.equal((await call('admin/event/create',{...config,title:'Occupied next week',date:'2027-08-09',first_tee:'10:00',last_tee:'10:50'},admin)).status,200);
+ const proposed={...config,title:'Repeating proposed',first_tee:'09:30',last_tee:'10:20',repeat:2,start_hole:'both'};
+ let r=await call('admin/event/create',proposed,admin);assert.equal(r.status,409);assert.equal(r.body.suggestions.length,2);
+ assert.deepEqual(r.body.suggestions.map(s=>[s.first_tee,s.last_tee]),[['11:00','11:50'],['08:00','08:50']]);
+ assert.ok(r.body.suggestions.every(s=>s.tee_count===12&&s.max_capacity===48));
+ assert.equal((await call('admin/event/create',{...proposed,...r.body.suggestions[0]},admin)).status,200);
+ const gapDate='2027-08-10',withBreak={...config,date:gapDate,title:'Event with break',first_tee:'08:00',last_tee:'11:50',break_start:'09:00',break_end:'11:00'};
+ assert.equal((await call('admin/event/create',withBreak,admin)).status,200);
+ r=await call('admin/event/create',{...config,date:gapDate,title:'During gap',first_tee:'08:40',last_tee:'09:30'},admin);
+ assert.equal(r.status,409);assert.equal(r.body.suggestions[0].first_tee,'09:00');assert.equal(r.body.suggestions[0].last_tee,'09:50');
+ assert.equal((await call('admin/event/create',{...config,date:gapDate,title:'During gap',...r.body.suggestions[0]},admin)).status,200);
+ // Existing bookings are not modified by a conflict; an edit suggestion can be applied.
+ const old=db.db.prepare("SELECT * FROM events WHERE title='During gap'").get();
+ r=await call('admin/event/preview',{...config,id:old.id,date:gapDate,title:'During gap',first_tee:'08:30',last_tee:'09:20'},admin);
+ assert.equal(r.status,409);assert.ok(r.body.suggestions.length);
+ assert.equal((await call('admin/event/preview',{...config,id:old.id,date:gapDate,title:'During gap',...r.body.suggestions[0]},admin)).status,200);
+ const date='2027-08-12';
+ assert.equal((await call('admin/event/create',{...config,date,title:'Most of day',first_tee:'01:00',last_tee:'22:50'},admin)).status,200);
+ r=await call('admin/event/create',{...config,date,title:'Shorter needed',first_tee:'08:00',last_tee:'10:00'},admin);
+ assert.equal(r.status,409);assert.ok(r.body.suggestions.length);assert.ok(r.body.suggestions.every(s=>s.shortened&&s.tee_count<13));
+ assert.equal((await call('admin/event/create',{...config,date,title:'Shorter needed',...r.body.suggestions[0]},admin)).status,200);
+});
+test('v6 uses an existing break even if full earlier/later alternatives exist, and can add a break',async()=>{
+ const config={title:'Existing gap',course:'Test',date:'2027-09-01',first_tee:'08:00',last_tee:'11:50',interval:10,max_players:4,holes:'18',start_hole:1,break_start:'09:00',break_end:'10:00',opens_days:6,opens_time:'00:00',closes_hours:0.5};
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ let r=await call('admin/event/create',{...config,title:'Proposed',first_tee:'08:50',last_tee:'10:40',break_start:'',break_end:''},admin);
+ assert.equal(r.status,409);
+ const gap=r.body.suggestions.find(s=>s.reason==='Use the break in an existing event');
+ assert.ok(gap);assert.equal(gap.first_tee,'09:00');assert.equal(gap.last_tee,'09:50');assert.equal(gap.shortened,true);
+ assert.equal((await call('admin/event/create',{...config,title:'Inside gap',...gap},admin)).status,200);
+ const date='2027-09-02';
+ assert.equal((await call('admin/event/create',{...config,date,title:'Middle',first_tee:'09:00',last_tee:'09:50',break_start:'',break_end:''},admin)).status,200);
+ r=await call('admin/event/create',{...config,date,title:'Around middle',first_tee:'08:00',last_tee:'10:50',break_start:'',break_end:''},admin);
+ const split=r.body.suggestions.find(s=>s.reason?.startsWith('Add or extend'));
+ assert.ok(split);assert.equal(split.first_tee,'08:00');assert.equal(split.last_tee,'10:50');assert.equal(split.break_start,'09:00');assert.equal(split.break_end,'10:00');
+ assert.equal((await call('admin/event/create',{...config,date,title:'Around middle',...split},admin)).status,200);
+});
+test('v6 linked weekly events: select, edit, conflict, backup and delete subsets',async()=>{
+ const config={title:'Series test',course:'Test',date:'2027-09-06',first_tee:'08:00',last_tee:'08:20',interval:10,max_players:4,holes:'18',start_hole:1,opens_days:6,opens_time:'00:00',closes_hours:0.5,repeat:3};
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ const series=db.db.prepare("SELECT * FROM events WHERE title='Series test' ORDER BY date").all();assert.equal(series.length,3);assert.ok(series[0].series_id);assert.ok(series.every(e=>e.series_id===series[0].series_id));
+ const [first,second,third]=series;
+ let r=await call('admin/event/related?id='+first.id,undefined,admin);assert.equal(r.status,200);assert.deepEqual(r.body.related.map(e=>e.id),[second.id,third.id]);
+ assert.equal((await call('admin/event/related?id='+first.id)).status,403);
+ assert.equal((await call('book',{event_id:second.id,slot:1,players:[{name:'Series player',email:'series@example.com'}]},admin)).status,200);
+ const proposal={...config,id:first.id,first_tee:'10:00',last_tee:'10:20',related_ids:[second.id]};
+ r=await call('admin/event/preview',proposal,admin);assert.equal(r.status,200,JSON.stringify(r.body));assert.equal(r.body.events.length,2);assert.equal(r.body.preview[0].date,second.date);
+ const versions=r.body.revisions;assert.equal((await call('admin/event/update',{...proposal,revision:r.body.revision,revisions:versions},admin)).status,200);
+ const updated=db.db.prepare("SELECT * FROM events WHERE series_id=? ORDER BY date").all(first.series_id);
+ assert.deepEqual(updated.map(x=>fmt(x.first_tee)),['10:00','10:00','08:00']);assert.deepEqual(updated.map(x=>x.date),series.map(x=>x.date));
+ assert.equal(asLocal(updated[1].opens_at),'2027-09-07T00:00');assert.equal(asLocal(updated[1].closes_at),'2027-09-13T09:30');
+ assert.equal((await call('event?id='+second.id)).body.bookings.length,1);
+ assert.equal((await call('admin/event/update',{...proposal,revision:versions[first.id],revisions:versions},admin)).status,409);
+ const unrelated=db.db.prepare("SELECT id FROM events WHERE series_id IS NULL LIMIT 1").get();
+ assert.equal((await call('admin/event/preview',{...proposal,related_ids:[unrelated.id]},admin)).status,400);
+ assert.equal((await call('admin/event/create',{...config,title:'Separate conflict',date:second.date,first_tee:'12:00',last_tee:'12:20',repeat:1},admin)).status,200);
+ r=await call('admin/event/preview',{...proposal,first_tee:'12:00',last_tee:'12:20'},admin);assert.equal(r.status,409);assert.ok(r.body.suggestions.length);
+ assert.equal(db.db.prepare('SELECT first_tee FROM events WHERE id=?').get(first.id).first_tee,600);
+ const backup=(await call('admin/backup',undefined,admin)).body;assert.equal(backup.format,'mYGolfBooking-v15');
+ assert.equal((await call('admin/restore',{backup,confirm:'RESTORE'},admin)).status,200);
+ r=await call('admin/event/related?id='+first.id,undefined,admin);assert.equal(r.body.related.length,2);
+ const confirmVersions=Object.fromEntries([r.body.event,...r.body.related].map(e=>[e.id,e.revision]));
+ assert.equal((await call('admin/event/delete',{id:first.id,related_ids:[third.id],revisions:confirmVersions,confirm:'DELETE'},admin)).status,200);
+ assert.equal((await call('event?id='+first.id)).status,404);assert.equal((await call('event?id='+third.id)).status,404);
+ assert.equal((await call('event?id='+second.id)).body.bookings.length,1);
+});
+test('v8 drafts are private and do not reserve tees; publishing checks conflicts and repeat count survives deletes',async()=>{
+ const config={title:'Draft series',course:'Test',date:'2027-10-08',first_tee:'08:00',last_tee:'08:20',interval:10,max_players:4,holes:'18',start_hole:1,opens_days:6,opens_time:'00:00',closes_hours:0.5,repeat:3};
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ const series=db.db.prepare("SELECT * FROM events WHERE title='Draft series' ORDER BY date").all(),[first,second,third]=series;
+ assert.ok(series.every(e=>e.repeat_count===3));
+ const draft={...config,id:first.id,status:'draft',related_ids:[second.id]};
+ let r=await call('admin/event/preview',draft,admin);assert.equal(r.status,200);assert.ok(r.body.events.every(e=>e.status==='Draft'));
+ assert.equal((await call('admin/event/update',{...draft,revision:r.body.revision,revisions:r.body.revisions},admin)).status,200);
+ assert.equal((await call('event?id='+first.id)).status,404);
+ const publicList=(await call('events?month=2027-10')).body.events;
+ assert.ok(!publicList.some(e=>e.id===first.id||e.id===second.id));
+ assert.ok(!(await call('events?month=2027-10&include_drafts=1')).body.events.some(e=>e.id===first.id));
+ const adminList=(await call('events?month=2027-10&include_drafts=1',undefined,admin)).body.events;
+ assert.equal(adminList.find(e=>e.id===first.id).booking_status,'Draft');
+ assert.equal((await call('event?id='+first.id,undefined,admin)).body.event.status,'draft');
+ assert.equal((await call('book',{event_id:first.id,slot:0,players:[{name:'Blocked',email:'blocked-draft@example.com'}]},admin)).status,400);
+ assert.equal((await call('admin/event/create',{...config,title:'Active replacement',repeat:1},admin)).status,200);
+ r=await call('admin/event/preview',{...draft,status:'active'},admin);assert.equal(r.status,409);assert.ok(r.body.suggestions.length);
+ const alternative={...draft,...r.body.suggestions[0],status:'active'};
+ r=await call('admin/event/preview',alternative,admin);assert.equal(r.status,200);
+ assert.equal((await call('admin/event/update',{...alternative,revision:r.body.revision,revisions:r.body.revisions},admin)).status,200);
+ assert.equal((await call('book',{event_id:first.id,slot:0,players:[{name:'Booked',email:'booked-draft@example.com'}]},admin)).status,200);
+ r=await call('admin/event/preview',{...alternative,status:'draft'},admin);assert.equal(r.status,409);assert.match(r.body.error,/has bookings/);
+ assert.equal((await call('admin/event/delete',{id:third.id,confirm:'DELETE'},admin)).status,200);
+ const related=(await call('admin/event/related?id='+first.id,undefined,admin)).body;
+ assert.equal(related.related.length,1);assert.equal(related.event.repeat_count,3);
+ // Save the second event as a draft and confirm backup/restore retains state.
+ const secondDraft={...alternative,id:second.id,date:second.date,related_ids:[],status:'draft'};
+ r=await call('admin/event/preview',secondDraft,admin);assert.equal(r.status,200);
+ assert.equal((await call('admin/event/update',{...secondDraft,revision:r.body.revision},admin)).status,200);
+ const backup=(await call('admin/backup',undefined,admin)).body;assert.equal(backup.format,'mYGolfBooking-v15');
+ assert.equal((await call('admin/restore',{backup,confirm:'RESTORE'},admin)).status,200);
+ assert.equal((await call('event?id='+second.id,undefined,admin)).body.event.status,'draft');
+ assert.equal((await call('event?id='+first.id,undefined,admin)).body.event.repeat_count,3);
+});
+test('v9 copying a weekly series as drafts permits identical tee windows without altering its source',async()=>{
+ const config={title:'Copy original',course:'Test',date:'2027-11-08',first_tee:'08:00',last_tee:'08:20',interval:10,max_players:4,holes:'18',start_hole:1,opens_days:6,opens_time:'00:00',closes_hours:0.5,repeat:3};
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ const original=db.db.prepare("SELECT * FROM events WHERE title='Copy original' ORDER BY date").all();
+ assert.equal((await call('admin/event/create',{...config,title:'Copied drafts',status:'draft'},admin)).status,200);
+ const copies=db.db.prepare("SELECT * FROM events WHERE title='Copied drafts' ORDER BY date").all();
+ assert.equal(copies.length,3);assert.ok(copies.every(e=>e.is_draft===1&&e.repeat_count===3&&e.series_id!==original[0].series_id));
+ assert.ok(db.db.prepare("SELECT * FROM events WHERE title='Copy original'").all().every(e=>e.is_draft===0&&e.status==='active'));
+ assert.ok(!(await call('events?month=2027-11')).body.events.some(e=>e.title==='Copied drafts'));
+ const list=(await call('events?month=2027-11&include_drafts=1',undefined,admin)).body.events;
+ assert.equal(list.filter(e=>e.title==='Copied drafts'&&e.booking_status==='Draft').length,3);
+});
+test('v11 daily booking limit across events, players, admin, waitlists and cancellation',async()=>{
+ const date=asLocal(now()+95*86400).slice(0,10),later=asLocal(now()+96*86400).slice(0,10);
+ const config={...event,date,title:'Daily test morning',first_tee:'08:00',last_tee:'08:00',event_end:'08:10',interval:10,closes_at:date+'T07:30',max_players:2};
+ const afternoon={...config,title:'Daily test afternoon',first_tee:'13:00',last_tee:'13:00',event_end:'13:10',start_hole:10};
+ const next={...afternoon,date:later,closes_at:later+'T07:30',title:'Daily test tomorrow'};
+ for(const e of [config,afternoon,next])assert.equal((await call('admin/event/create',e,admin)).status,200);
+ const id=title=>db.db.prepare('SELECT id FROM events WHERE title=?').get(title).id;
+ const am=id(config.title),pm=id(afternoon.title),nm=id(next.title);
+ const daily=await user('daily@example.com','Daily');
+ const p={name:'Daily',email:'daily@example.com'},other={name:'Other',email:'daily-other@example.com'},fill={name:'Fill',email:'daily-fill@example.com'};
+ const book=(event_id,players,cookie=admin)=>call('book',{event_id,slot:0,players},cookie);
+ assert.equal((await book(am,[p],alice)).status,200);
+ let rejected=await book(pm,[other,{...p,email:'DAILY@example.com'}],bob);
+ assert.equal(rejected.status,409);assert.match(rejected.body.error,/Only one booking per player per day/);
+ assert.equal((await call('event?id='+pm)).body.bookings.length,0);
+ assert.equal((await book(pm,[p])).status,409);
+ assert.equal((await book(nm,[p])).status,200);
+ assert.equal((await book(pm,[other,fill])).status,200);
+ assert.equal((await call('waitlist/join',{event_id:pm},daily)).status,409);
+ const old=(await call('event?id='+am)).body;
+ assert.equal((await call('booking/edit',{id:old.bookings[0].id,name:'Daily edited',slot:0},daily)).status,200);
+ // Date changes must not introduce a double booking, even with non-overlapping times.
+ let preview=await call('admin/event/preview',{...config,date:later,closes_at:later+'T07:30',id:am},admin);
+ assert.equal(preview.status,409);assert.match(preview.body.error,/two bookings/);
+ // Cancelled events release the day, and reactivation is checked.
+ let revision=(await call('event?id='+am)).body.event.revision;
+ assert.equal((await call('admin/event/update',{...config,id:am,status:'cancelled',revision},admin)).status,200);
+ const booked=(await call('event?id='+pm)).body.bookings;
+ assert.equal((await call('booking/delete',{id:booked[0].id},admin)).status,200);
+ assert.equal((await book(pm,[p])).status,200);
+ revision=(await call('event?id='+am)).body.event.revision;
+ const activate=await call('admin/event/update',{...config,id:am,status:'active',revision},admin);
+ assert.equal(activate.status,409);assert.match(activate.body.error,/two bookings/);
+ // Removing the remaining booking releases the day again.
+ const pmb=(await call('event?id='+pm,undefined,admin)).body.bookings.find(x=>x.email===p.email);
+ assert.equal((await call('booking/delete',{id:pmb.id},admin)).status,200);
+ assert.equal((await call('admin/event/update',{...config,id:am,status:'active',revision},admin)).status,200);
+ assert.equal((await book(pm,[p])).status,409);
+ const amb=(await call('event?id='+am,undefined,admin)).body.bookings[0];
+ assert.equal((await call('booking/delete',{id:amb.id},admin)).status,200);
+ assert.equal((await book(pm,[p])).status,200);
+ // Backups cannot restore an invalid active same-day pair.
+ const backup=(await call('admin/backup',undefined,admin)).body, prior=backup.bookings.length;
+ backup.bookings.push({...backup.bookings.find(b=>b.event_id===pm&&b.email===p.email),id:'duplicate-v11',event_id:am});
+ assert.equal((await call('admin/restore',{backup,confirm:'RESTORE'},admin)).status,409);
+ assert.equal((await call('admin/backup',undefined,admin)).body.bookings.length,prior);
+});
+test('v12 Admin can book upcoming events before public opening without bypassing player limits',async()=>{
+ const date=asLocal(now()+155*86400).slice(0,10);
+ const config={title:'Upcoming admin test',course:'Early',date,first_tee:'08:00',last_tee:'08:00',interval:10,holes:'18',start_hole:1,max_players:1,opens_days:6,opens_time:'08:00',closes_hours:0.5};
+ const afternoon={...config,title:'Upcoming admin test afternoon',first_tee:'13:00',last_tee:'13:00'};
+ for(const e of [config,afternoon])assert.equal((await call('admin/event/create',e,admin)).status,200);
+ const id=title=>db.db.prepare('SELECT id FROM events WHERE title=?').get(title).id,am=id(config.title),pm=id(afternoon.title);
+ const p={name:'Early',email:'early-admin@example.com'};
+ const book=(event_id,player,cookie)=>call('book',{event_id,slot:0,players:[player]},cookie);
+ assert.equal((await call('event?id='+am)).body.event.booking_status,'Upcoming');
+ assert.equal((await book(am,p,alice)).status,409);
+ assert.equal((await book(am,p,admin)).status,200);
+ assert.equal((await book(pm,p,admin)).status,409);
+ assert.equal((await book(am,{name:'Late',email:'other-early@example.com'},admin)).status,409);
+ assert.equal((await book(pm,{name:'Late',email:'other-early@example.com'},alice)).status,409);
+ assert.equal((await call('event?id='+am)).body.event.booking_status,'Upcoming');
+});
+
+test('notifications default off: previously verified users can book without a provider',async()=>{
+ const date=asLocal(now()+195*86400).slice(0,10);
+ const config={...event,title:'No mail test',date,first_tee:'08:00',last_tee:'08:10',interval:10,event_end:'08:20',closes_at:date+'T07:30'};
+ await user('nomail@example.com','No Mail');await user('no-mail-guest@example.com','Guest');
+ const old={...env};delete env.EMAIL_NOTIFICATIONS;delete env.RESEND_API_KEY;delete env.MAIL_FROM;
+ try{
+  assert.equal((await call('me')).body.notificationsEnabled,false);
+  assert.equal((await call('player/signin',{name:'Unregistered',email:'no-provider-new@example.com'})).status,503);
+  const before=db.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n;
+  assert.equal((await call('admin/event/create',config,admin)).status,200);
+  const id=db.db.prepare("SELECT id FROM events WHERE title='No mail test'").get().id;
+  const signed=await call('player/signin',{name:'No Mail',email:'nomail@example.com'});assert.equal(signed.status,200);
+  assert.equal((await call('book',{event_id:id,slot:0,players:[{name:'No Mail',email:'nomail@example.com'},{name:'Guest',email:'no-mail-guest@example.com'}]},signed.cookie)).status,200);
+  const guest=await call('player/signin',{name:'Guest',email:'no-mail-guest@example.com'});assert.equal(guest.status,200);
+  const mine=(await call('mine',undefined,guest.cookie)).body.bookings;assert.equal(mine.length,1);
+  assert.equal((await call('booking/edit',{id:mine[0].id,name:'Guest',slot:1},guest.cookie)).status,200);
+  assert.equal((await call('booking/delete',{id:mine[0].id},guest.cookie)).status,200);
+  assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n,before);
+  assert.equal((await call('admin/mail',undefined,admin)).body.enabled,false);
+  // Credentials alone must not re-enable sending.
+  env.RESEND_API_KEY='mock-only';env.MAIL_FROM='mYGolfBooking <test@example.com>';
+  assert.equal((await call('me')).body.notificationsEnabled,false);
+ }finally{Object.assign(env,old)}
+});
+test('v14 personal opt-in defaults off, controls recipient queues and can be switched off',async()=>{
+ const date=asLocal(now()+225*86400).slice(0,10);
+ const config={...event,title:'Preferences test',date,first_tee:'08:00',last_tee:'08:10',interval:10,event_end:'08:20',closes_at:date+'T07:30'};
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ const id=db.db.prepare("SELECT id FROM events WHERE title='Preferences test'").get().id;
+ const invalid=await call('player/signin',{name:'Invalid',email:'not-an-email',emailNotifications:true});assert.equal(invalid.status,400);
+ const a=await verifyPlayer('Opted in','opted-in@example.com',true);
+ const b=await verifyPlayer('Opted out','opted-out@example.com');
+ assert.equal(a.status,200);assert.equal(b.status,200);
+ assert.equal((await call('me',undefined,a.cookie)).body.user.emailNotifications,true);
+ assert.equal((await call('me',undefined,b.cookie)).body.user.emailNotifications,false);
+ assert.equal((await call('player/signin',{name:'Corrected name',email:'opted-in@example.com',emailNotifications:true})).status,200);
+ assert.equal((await call('me',undefined,a.cookie)).body.user.emailNotifications,true);
+ const players=[{name:'Opted in',email:'opted-in@example.com'},{name:'Opted out',email:'opted-out@example.com'},{name:'Unregistered',email:'unregistered-pref@example.com'}];
+ assert.equal((await call('book',{event_id:id,slot:0,players},admin)).status,200);
+ const pending=em=>db.db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL AND verification_id IS NULL AND recipient=?').get(em).n;
+ assert.equal(pending(players[0].email),1);assert.equal(pending(players[1].email),0);assert.equal(pending(players[2].email),0);
+ assert.equal((await call('player/notifications',{emailNotifications:false},a.cookie)).status,200);
+ assert.equal(pending(players[0].email),0);
+ assert.equal((await call('player/notifications',{emailNotifications:true},b.cookie)).status,200);
+ const booking=(await call('mine',undefined,b.cookie)).body.bookings[0];
+ assert.equal(pending(players[1].email),0);
+ assert.equal((await call('booking/edit',{id:booking.id,name:'Opted out',slot:1},b.cookie)).status,200);
+ assert.equal(pending(players[1].email),1);
+ assert.equal((await call('player/notifications',{emailNotifications:'yes'},b.cookie)).status,400);
+ assert.equal((await call('player/notifications',{emailNotifications:false})).status,401);
+ assert.equal((await call('player/signin',{name:'Opted out',email:players[1].email,emailNotifications:false})).status,200);
+ assert.equal(pending(players[1].email),0);
+});
+test('v15 provisional guest holds capacity, email correction invalidates link, verify confirms, expiry releases, Admin cleanup preserves confirmed',async()=>{
+ const date=asLocal(now()+245*86400).slice(0,10);
+ const config={...event,title:'Pending guest test',date,first_tee:'08:00',last_tee:'08:10',interval:10,event_end:'08:20',closes_at:date+'T07:30',max_players:1};
+ assert.equal((await call('admin/verification-settings',undefined,admin)).body.hours,3);
+ assert.equal((await call('admin/verification-settings',{hours:2},admin)).status,200);
+ assert.equal((await call('admin/verification-settings',{hours:0},admin)).status,400);
+ assert.equal((await call('admin/event/create',config,admin)).status,200);
+ const id=db.db.prepare("SELECT id FROM events WHERE title='Pending guest test'").get().id;
+ const book=(name,email,slot=0,cookie=alice)=>call('book',{event_id:id,slot,players:[{name,email}]},cookie);
+ const pending=await book('Wrong Name','typo-pending@example.com');
+ assert.equal(pending.status,200);assert.equal(pending.body.pending,1);
+ let b=(await call('event?id='+id,undefined,alice)).body.bookings[0];
+ assert.ok(Math.abs(b.pending_until-now()-7200)<5);assert.ok(b.canManage);
+ const oldToken=latestToken(b.email);assert.ok(oldToken);
+ assert.equal((await book('Other','bob@example.com')).status,409);
+ assert.equal((await book('Wrong Name','typo-pending@example.com',1)).status,409);
+ assert.equal((await call('booking/edit',{id:b.id,name:'Name Fixed',email:b.email,slot:0},alice)).status,200);
+ assert.equal((await call('booking/edit',{id:b.id,name:'Guest Corrected',email:'pending-correct@example.com',slot:0},bob)).status,403);
+ assert.equal((await call('booking/edit',{id:b.id,name:'Guest Corrected',email:'pending-correct@example.com',slot:0},alice)).status,200);
+ assert.equal((await call('verify/confirm',{token:oldToken})).status,410);
+ b=(await call('event?id='+id,undefined,alice)).body.bookings[0];assert.equal(b.email,'pending-correct@example.com');assert.equal(b.name,'Guest Corrected');
+ const newToken=latestToken(b.email);assert.ok(newToken);
+ const verified=await call('verify/confirm',{token:newToken});assert.equal(verified.status,200);
+ assert.equal((await call('mine',undefined,verified.cookie)).body.bookings[0].pending_until,null);
+ assert.equal((await call('booking/edit',{id:b.id,name:'Different email',email:'another-pending@example.com',slot:0},alice)).status,409);
+ const renamed=await call('player/signin',{name:'New Descriptor',email:b.email});assert.equal(renamed.status,200);
+ assert.equal((await call('mine',undefined,renamed.cookie)).body.bookings[0].id,b.id);
+ assert.equal((await call('me',undefined,renamed.cookie)).body.user.name,'New Descriptor');
+ assert.equal((await book('Expired','expire-pending@example.com',1)).body.pending,1);
+ const exp=db.db.prepare("SELECT id FROM bookings WHERE email='expire-pending@example.com'").get().id,expToken=latestToken('expire-pending@example.com');
+ db.db.prepare('UPDATE bookings SET pending_until=? WHERE id=?').run(now()-1,exp);
+ assert.equal((await call('event?id='+id)).body.bookings.length,1);
+ assert.equal((await call('verify/confirm',{token:expToken})).status,410);
+ assert.equal((await book('Clean Me','clean-pending@example.com',1)).body.pending,1);
+ const legacyDate=asLocal(now()+246*86400).slice(0,10);
+ assert.equal((await call('admin/event/create',{...config,title:'Legacy confirmed',date:legacyDate,closes_at:legacyDate+'T07:30'},admin)).status,200);
+ const legacyId=db.db.prepare("SELECT id FROM events WHERE title='Legacy confirmed'").get().id;
+ db.db.prepare("INSERT INTO bookings(id,event_id,slot,name,email,creator_email,created_at,updated_at) VALUES('legacy-confirmed-v15',?,0,'Legacy','clean-pending@example.com','admin',?,?)").run(legacyId,now(),now());
+ const cleanup=(await call('admin/unverified',undefined,admin)).body.users.find(u=>u.email==='clean-pending@example.com');assert.equal(cleanup.pending,1);assert.equal(cleanup.confirmed,1);
+ assert.equal((await call('admin/unverified/delete',{email:cleanup.email,confirm:'DELETE'},alice)).status,403);
+ assert.equal((await call('admin/unverified/delete',{email:cleanup.email,confirm:'DELETE'},admin)).status,200);
+ assert.equal((await call('event?id='+legacyId)).body.bookings.length,1);
+ assert.equal((await call('event?id='+id)).body.bookings.length,1);
+ assert.equal((await call('admin/unverified/delete',{email:b.email,confirm:'DELETE'},admin)).status,409);
+ assert.equal((await call('admin/verification-settings',{hours:3},admin)).status,200);
+});
+test('v15 signup cancel revokes its link and mandatory verification uses Gmail even with notifications off (mock)',async()=>{
+ const {flush}=await import('../lib/core.js'),prior={...env};
+ env.EMAIL_NOTIFICATIONS='false';env.EMAIL_PROVIDER='gmail';env.GMAIL_CLIENT_ID='test-client';env.GMAIL_CLIENT_SECRET='test-secret';env.GMAIL_REFRESH_TOKEN='test-refresh';env.GMAIL_FROM='sender@example.com';
+ const originalFetch=globalThis.fetch,requests=[];
+ try{
+  const r=await call('player/signin',{name:'Cancel signup',email:'cancel-verify@example.com',emailNotifications:false});
+  assert.equal(r.body.verificationRequired,true);const cancelled=latestToken('cancel-verify@example.com');
+  assert.equal((await call('player/verification/cancel',{requestId:r.body.requestId})).status,200);
+  assert.equal((await call('verify/confirm',{token:cancelled})).status,410);
+  const corrected=await call('player/signin',{name:'Correct signup',email:'gmail-verify@example.com',emailNotifications:false});
+  assert.equal(corrected.body.verificationRequired,true);
+  // Run provider delivery in an isolated DB so existing test invitations cannot consume the batch.
+  const fresh=new LocalDB(),C=await import('../lib/core.js'),request=await C.verificationRequest(fresh,'gmail-verify@example.com','Correct signup',now()+3600,base,0);
+  await fresh.batch(request.statements);
+  globalThis.fetch=async(url,opts)=>{requests.push({url,opts});return new Response(JSON.stringify(String(url).includes('oauth2.googleapis.com')?{access_token:'mock-token'}:{id:'mock-mail'}),{status:200})};
+  const sent=await flush({...env,DB:fresh},10);assert.equal(sent.sent,1);assert.equal(sent.enabled,false);
+  assert.equal(requests.length,2);assert.match(requests[0].url,/oauth2.googleapis.com/);assert.match(requests[1].url,/gmail.googleapis.com/);
+  const raw=JSON.parse(requests[1].opts.body).raw;const mime=Buffer.from(raw,'base64url').toString('utf8');assert.match(mime,/To: gmail-verify@example.com/);assert.match(mime,/Subject: =\?UTF-8\?B\?/);
+  const body=Buffer.from(mime.split('\r\n\r\n')[1].replace(/\s/g,''),'base64').toString('utf8');assert.match(body,/#verify=[a-f0-9]{64}/);
+ }finally{globalThis.fetch=originalFetch;for(const k of ['EMAIL_PROVIDER','GMAIL_CLIENT_ID','GMAIL_CLIENT_SECRET','GMAIL_REFRESH_TOKEN','GMAIL_FROM'])delete env[k];Object.assign(env,prior)}
 });
